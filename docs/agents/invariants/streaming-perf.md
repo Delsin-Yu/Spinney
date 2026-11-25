@@ -225,6 +225,29 @@ the click that opens *that* group (`paintStepsBody` builds it once, from the gro
 the old scroll *window* now applies only to a tool-less long turn: a card with steps is
 bounded by the folds instead, and `renderNodeItems` skips `paintItemsWindow` for it.
 
+**A folded group also hands its step *details* back, live card or cold one.** A row's
+`.tool-detail` is where a card's weight actually is: the code surface paints
+`CODE_VIEW_H` worth of lines even inside a `display: none` body
+(`scroller.clientHeight || CODE_VIEW_H`, `media/main.js`). Measured on a real 103-node
+session (`dom=50967`), its three fattest cards held 44 / 119 / 109 tool rows, while every
+answer's markdown came to about 150 elements — so the details, not the prose, were the
+count, and the live path keeps them for the life of the card because a streamed turn is
+never re-rendered from history. `setStepsFold` therefore hands them back in the fold
+direction and rebuilds them on the open one (`stripRowDetail` / `restoreRowDetail`): the
+row keeps its line, its verb, its chip, its count and its own state, plus the one fact its
+rebuild needs (`_detailOpts`, the same object `addTool` / `updateTool` hand
+`paintToolDetail`), and the paint closure the strip drops is what
+`tools/check-webview.js` pins (`stripped=true`, `paint` gone, and the same row element back
+with its detail rebuilt on the click).
+
+Four refusals, and they are the whole safety of it: a row the reader has **open**, the row
+of a **running or composing** call (its detail is about to be repainted from the result), a
+row holding the document's **focus or a selection**, and **every row while a find is on**
+(`findState.active`). The last one is a real trade-off worth saying out loud: a find walks
+text nodes, and a detail that has been handed back is no longer in the card, so text inside
+a folded step is found only after that group is opened. Keeping the details for a search
+would restore exactly the weight this removes.
+
 **The two rows.** A tool call and a piece of reasoning are *lines in the essay*, not boxes
 stacked on it, and each has one renderer used by both the live path and the history
 repaint. The log carries **three type levels** and nothing louder: the prose and the
@@ -773,6 +796,76 @@ layer, while every stall of that session was inside an unfocused window. `canvas
 `zoom=` are now on the surface readout so the next one can be judged without arithmetic, and
 the load beside it is worth naming too: 40–58 ms per streaming message handler and 410–757
 messages a second handed to the tab.
+
+**The layer, measured on a stutter that was not a freeze (2026-11-23, `perf-74860.log`,
+build 0.7.1).** A 103-node session (`activeNodeId` = `mwtg80o4mtdmd1`, store key
+`b3d305591a1786c0`) with `dom=50967`, `cards=103`, `skip=102`, `canvas=3208x16302` at
+`zoom=1.49 dpr=1.5` — i.e. one layer of `canvasDev=7170x36435`. Four hours of use gave the
+cleanest reading this file has had of **which** gesture is slow, because the document was big
+enough for the cost to show and there was a second, tiny session in the same window to compare
+with:
+
+| gesture | n | avg worst frame | max long task | gestures with a long task |
+|---|---|---|---|---|
+| `pan` | 116 | 115 ms | 271 ms | **101** |
+| `wheel` | 32 | 27 ms | 267 ms | 2 |
+| `typing` | 147 | 28 ms | 302 ms | 13 |
+| `pan` (a `dom=5354` session, same window) | 1 | 43 ms | 0 | 0 |
+
+Every pan carried **exactly one** long task of 262–271 ms, whatever the zoom and whatever the
+gesture length (`ms=600 events=2` had one too), while the pan handler measured `handler=0/0`,
+`webview-handler` saw no `tree` message during those gestures (`host=` was empty), and
+`relayout()` reported **one** pass over 40 ms in the whole file (`webview-phase phase=layout
+ms=64 moving=0 cards=90`). The answer is the one thing that is built per gesture:
+`body.panning` (`will-change: transform`) is added on the first move and removed
+`PAN_SETTLE_MS` after the last one, so each gesture builds a 7 170 × 36 435 device-pixel layer.
+
+**Keeping that layer was tried and reverted the same hour, and the reason matters more than
+the measurement.** With the layer kept across gestures every pan came back `longTasks=0`
+(0 of 40 pans, against 101 of 116 before), so the cost *is* that layer — but the tree stayed
+**blurry at every zoom the layer had not rastered for**, node text included, and the
+**composer stopped taking clicks**, because a composited layer holds its stale raster and its
+own stale bounds. A remove-and-retake one frame apart (the `perfOnNudge` shape) did not make
+the engine raster again at the new scale. The hint's short life is therefore load-bearing:
+**sharp text at rest needs the canvas painted on the main thread at the real scale**, so the
+per-gesture cost stays until the tree behind that layer is smaller. Read the next
+`webview-gesture gesture=pan … longTasks=` on a document of the *same* `dom=` before crediting
+any of this: the reload that followed the experiment restored the session with summarised
+cards, so its `dom=4815` and its `longTasks=0` were never the 51k-element comparison.
+
+**And the split that would have named the 265 ms first was empty.** All 140 `webview-surface`
+samples of that file read `loafN=0` / `loafMs=0`, no `webview-longframe` line was written, and
+`longtask` entries of 265 ms were in the same file: the long-animation-frame observer had never
+produced a single entry, and both ways that can happen (an engine without the entry type, a
+refused `observe()`) were silent. The `boot` line now carries `loaf=` — `on`,
+`unsupported(<n>)` with the engine's own entry-type count, `no-observer`, or
+`throw:<message>` — so the next log says whether the split exists before anything is concluded
+from its absence.
+
+**The answer is that this engine never feeds it.** The first boot of the next build read
+`webview-boot … loaf=on` (VS Code 1.147.0, `perf-59380.log`), so the entry type is known and
+the observer is registered — and the gestures after it still carried no `loafMs`, its surface
+samples still read `loafN=0`, and a `dom=4815` document with `worstFrame=17–42` produced none
+either. An accepted observer that delivers nothing means **`long-animation-frame` is not a
+usable split in this environment**, so a long task has to be attributed by other means
+(`gesture=… longTasks=`, `webview-handler`, `webview-phase phase=layout`, and the engine's own
+`paint` report) rather than waited for. Do not expect a `webview-longframe` line: it costs one
+observer and writes nothing here.
+
+**A `tree` message was the other half, and it was the selectors.** `webview-handler
+message=tree` crossed the 40 ms threshold 203 times (avg 82 ms, max 171 ms) while `path` — the
+same shape, once — came in at 69 ms, and the host posts a whole `tree` for every background job
+registration and completion (`tree-post why=bg-register|bg-complete|deliver`, 83 each in those
+four hours, ~83 KB per payload). `renderTree` re-describes every card by looking its parts up by
+selector, and `card.querySelector` / `byClass` are both **whole-subtree** walks: seven of them
+per card per message, over cards that hold ten thousand elements
+(`fat=mwtfwqkuh76t2z:10444,mwt7h28zxge2v5:7466,mwt83ovex4nxf5:4932` — all three on the active
+path, so `cv-skip` never covers them and `unloadCardItems` never releases them). The parts are
+created once in `createNodeCard` and never replaced, so they are cached there
+(`cacheCardParts`, `cardPart`) and every sync function now looks inside the card's **head** or
+asks the cache; `directChild` is for the one part that is appended straight to the card (a
+sub-agent's result footer). A repaint's selector work is now a handful of children per card
+instead of the whole log.
 
 **Nothing above the nudge is automatic**, and that is a rule rather than a missing
 feature: a silent repair hides the defect — the tab paints again, the user never learns

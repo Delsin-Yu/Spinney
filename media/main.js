@@ -973,20 +973,41 @@
     }
   }
 
-  /** Arm the document-level record: the long-frame observer and the surface sampler. */
+  /**
+   * How the long-animation-frame observer ended up, reported on the `boot` line.
+   *
+   * WHY IT IS REPORTED AT ALL. A real four-hour log (build 0.7.1, `perf-74860.log`) held
+   * 140 surface samples with `loafN=0`, not one `webview-longframe`, and `longtask` entries
+   * of 265 ms in the same file. The split LoAF exists for — script vs. style/layout vs.
+   * render — was therefore **empty**, and nothing in that log could say why: both the
+   * "this engine is too old" path and a refused `observe()` were silent. So the state of
+   * the observer is part of the measurement now, and the count of entry types tells "old
+   * engine" apart from "engine that should know this type". `perfLoafFields` still returns
+   * nothing when there is no entry: a gesture line says `loaf=` never, and this line is
+   * where the reader finds out why.
+   */
+  let loafState = 'off';
   function perfStartDocumentRecord() {
     try {
       if (typeof PerformanceObserver === 'function') {
         const types = PerformanceObserver.supportedEntryTypes;
+        const count = Array.isArray(types) ? types.length : 0;
         if (Array.isArray(types) && types.indexOf('long-animation-frame') >= 0) {
           const observer = new PerformanceObserver((list) => {
             for (const entry of list.getEntries()) perfNoteLongFrame(entry);
           });
           observer.observe({ entryTypes: ['long-animation-frame'] });
+          loafState = 'on';
+        } else {
+          loafState = 'unsupported(' + count + ')';
         }
+      } else {
+        loafState = 'no-observer';
       }
     } catch (err) {
-      /* an older engine has no long animation frames */
+      // Swallowed until now, which is exactly how a split that never existed read as a
+      // split that had nothing to say.
+      loafState = 'throw:' + ((err && err.message) || String(err));
     }
     perfStartSurfaceSampler();
     try {
@@ -998,7 +1019,10 @@
       /* no window to listen to */
     }
     // The fresh baseline: the line a reload's first sample is compared against.
-    perfPost('boot', Object.assign({ life: 0, samples: 0 }, { heap: perfHeapMb() }, perfGestureSurface()));
+    perfPost(
+      'boot',
+      Object.assign({ life: 0, samples: 0, loaf: loafState }, { heap: perfHeapMb() }, perfGestureSurface()),
+    );
   }
 
   // ---- The frame sampler (the probe behind `stall`) ----------------------------
@@ -1670,6 +1694,74 @@
       if (child.classList && child.classList.contains(name)) return child;
       const nested = byClass(child, name);
       if (nested) return nested;
+    }
+    return null;
+  }
+
+  /**
+   * A card's own building blocks, each looked up **once** per card and kept.
+   *
+   * WHY. `renderTree` / `renderPath` re-describe every card of the session on every `tree`
+   * message, and each description reached for the same few parts by selector. Both
+   * `card.querySelector` and `byClass` are whole-subtree searches, and one long turn's card
+   * holds about ten thousand elements (measured on a 103-node session: `dom=50967`, with
+   * `mwtfwqkuh76t2z:10444`, `mwt7h28zxge2v5:7466`, `mwt83ovex4nxf5:4932`). Seven of those
+   * searches per card per message is what a `tree` message cost: `webview-handler
+   * message=tree ms=82` on average, 203 of them over the 40 ms threshold in four hours,
+   * while `path` (the same shape, once) came in at 69 ms.
+   *
+   * The parts are created once in `createNodeCard` and never replaced afterwards; a render
+   * rewrites their *contents* (`renderNodeItems` empties `.node-work` and `.node-ask`). So
+   * one lookup per part is all a card ever needs, whatever the size of its log.
+   *
+   * A **missing** part is not cached: a card can legitimately lack one (the composer card
+   * has no ask and no log, a `resume` card has no delete button, badges are created on
+   * demand), and a remembered `null` would go stale the moment the element appeared. The
+   * lookup falls back to the card's own selector, so a card built without
+   * `cacheCardParts` costs exactly what it cost before.
+   */
+  const CARD_PARTS = {
+    head: '.node-head',
+    status: '.node-status',
+    del: '.node-del',
+    ask: '.node-ask',
+    body: '.node-body',
+    work: '.node-work',
+    workWrap: '.node-work-wrap',
+    excerpt: '.node-excerpt',
+    usage: '.node-usage',
+    loading: '.node-loading',
+  };
+
+  function cardPart(card, name) {
+    if (!card) return null;
+    const cache = card._parts || (card._parts = Object.create(null));
+    const hit = cache[name];
+    if (hit) return hit;
+    const selector = Object.prototype.hasOwnProperty.call(CARD_PARTS, name) ? CARD_PARTS[name] : null;
+    const found = selector && card.querySelector ? card.querySelector(selector) : null;
+    if (found) cache[name] = found;
+    return found || null;
+  }
+
+  /** Fill a card's part cache at creation, so no repaint has to look any of them up. */
+  function cacheCardParts(card, parts) {
+    if (!card || !parts) return;
+    const cache = card._parts || (card._parts = Object.create(null));
+    for (const name in parts) {
+      if (parts[name]) cache[name] = parts[name];
+    }
+  }
+
+  /**
+   * The first **direct child** of `root` wearing this plain class. For the parts that are
+   * always placed straight into a container (a sub-agent's one-line result footer is
+   * appended to the card itself), so the answer costs a handful of children instead of the
+   * whole card: `byClass` would walk all ten thousand elements of a long turn's log.
+   */
+  function directChild(root, name) {
+    for (const child of (root && root.children) || []) {
+      if (child.classList && child.classList.contains(name)) return child;
     }
     return null;
   }
@@ -2651,6 +2743,91 @@
     group.classList.toggle('steps-folded', group._folded);
     const chev = group._head && group._head.querySelector('.chev');
     if (chev) chev.classList.toggle('open', !group._folded);
+    // The rows' details follow the fold, in both directions (see `stripRowDetail`).
+    if (group._folded) stripStepsBody(group);
+    else restoreStepsBody(group);
+  }
+
+  /**
+   * A folded group's rows hand their **detail** back to the garbage collector.
+   *
+   * WHY. A tool row's detail is where a card's weight is: the code surface paints
+   * `CODE_VIEW_H` worth of lines even inside a folded, `display: none` body. Measured on a
+   * real 103-node session (`dom=50967`), its three fattest cards held 44 / 119 / 109 tool
+   * rows, while the answers' markdown came to about 150 elements each — so the details,
+   * not the prose, are the count. A folded body is neither laid out nor painted, so those
+   * elements cost only memory, style recalculation and every walk over the card, which is
+   * what a `tree` repaint, a cold open and a find pass pay for.
+   *
+   * The row itself **stays**: its one line, its verb, its chip, its count in `Ran N steps`
+   * and its own open/folded state. What goes is `paintToolDetail`'s output, and the few
+   * facts its rebuild needs are kept on the row (`_detailOpts`) — the same object
+   * `addTool` / `updateTool` hand that function, so the rebuild is one call and produces
+   * the element the reader would have had anyway.
+   *
+   * Refused (and the row keeps its detail) for: a row the reader has open, the row of a
+   * running or composing call (its detail is about to be repainted from the result), a row
+   * holding the document's focus or a selection, and every row while a find is open — its
+   * marks are text nodes inside those details.
+   */
+  function stripRowDetail(row) {
+    if (!row || !row._detailEl || row._detailStripped) return false;
+    if (isRowOpen(row)) return false;
+    if (row.classList.contains('running') || row.classList.contains('live')) return false;
+    if (findState && findState.active) return false;
+    try {
+      if (document.activeElement && row.contains(document.activeElement)) return false;
+      const selection = typeof window.getSelection === 'function' ? window.getSelection() : null;
+      if (selection && selection.anchorNode && row.contains(selection.anchorNode)) return false;
+    } catch (err) {
+      /* no selection API: the other refusals still hold */
+    }
+    if (!row._detailOpts) return false;
+    // The paint closure belongs to the children that are going away.
+    row._detailEl.textContent = '';
+    row._detailEl.classList.remove('has-viewer');
+    row._detailEl._paint = null;
+    row._detailStripped = true;
+    return true;
+  }
+
+  /** The group is open again: rebuild the one call that made each stripped detail. */
+  function restoreRowDetail(row) {
+    if (!row || !row._detailStripped) return;
+    const opts = row._detailOpts;
+    const detail = row._detailEl;
+    row._detailStripped = false;
+    if (!detail || !opts) return;
+    paintToolDetail(detail, opts);
+    // The body was `display: none` until this pass, so a code surface measured nothing and
+    // fell back to its default page. One frame later the box is real: let it re-measure
+    // itself, exactly as `updateTool` does for a fresh result.
+    requestAnimationFrame(() => {
+      try {
+        if (row._detailStripped || !detail._paint) return;
+        detail._paint();
+      } catch (err) {
+        /* a viewer that cannot measure is still readable */
+      }
+    });
+  }
+
+  /** Strip every tool row of a folded group (see `stripRowDetail`). */
+  function stripStepsBody(group) {
+    const body = group && group._body;
+    if (!body) return;
+    for (const row of body.children || []) {
+      if (row && row.dataset && row.dataset.kind === 'tool') stripRowDetail(row);
+    }
+  }
+
+  /** Rebuild every stripped tool row of an opened group. */
+  function restoreStepsBody(group) {
+    const body = group && group._body;
+    if (!body) return;
+    for (const row of body.children || []) {
+      if (row && row.dataset && row.dataset.kind === 'tool') restoreRowDetail(row);
+    }
   }
 
   /**
@@ -3178,7 +3355,7 @@
     if (!card || !card.querySelector) return;
     const id = card._nodeId;
     const meta = id ? treeNodes[id] : null;
-    const ask = card.querySelector('.node-ask');
+    const ask = cardPart(card, 'ask');
     if (!ask) return;
     const want = !!id && !!card._askText && !isSidecarKind(meta && meta.kind);
     const btn = card._askEditBtn;
@@ -3208,7 +3385,7 @@
       ev.stopPropagation();
       // One button, two meanings. Cancelling takes the same path Esc takes, so the two
       // ways out of an edit can never diverge.
-      const open = card.querySelector('.node-ask');
+      const open = cardPart(card, 'ask');
       if (open && open._askEditing) renderAsk(card);
       else beginAskEdit(card);
     });
@@ -3228,7 +3405,7 @@
    */
   function beginAskEdit(card) {
     const id = card && card._nodeId;
-    const ask = card && card.querySelector ? card.querySelector('.node-ask') : null;
+    const ask = cardPart(card, 'ask');
     if (!id || !ask || ask._askEditing) return;
     ask._askEditing = true;
     ask.innerHTML = '';
@@ -3274,7 +3451,7 @@
    * there before the edit — Markdown, image attachments and the pencil included.
    */
   function renderAsk(card) {
-    const ask = card && card.querySelector ? card.querySelector('.node-ask') : null;
+    const ask = cardPart(card, 'ask');
     if (!ask) return;
     // A focused editor is going away with the ask's body: hand the caret back first, so
     // nothing keeps the focus on an element that no longer exists.
@@ -3295,7 +3472,7 @@
    * textarea nobody asked to keep — is closed here first. Cheap when nothing was open.
    */
   function cancelAskEdit(card) {
-    const ask = card && card.querySelector ? card.querySelector('.node-ask') : null;
+    const ask = cardPart(card, 'ask');
     if (!ask || !ask._askEditing) return false;
     renderAsk(card);
     return true;
@@ -5803,7 +5980,9 @@
     syncSessionRounds(head, name, opts.content, byClass(head, 'tool-elapsed'));
     node.appendChild(head);
     const detail = el('div', 'tool-detail hidden');
-    paintToolDetail(detail, {
+    // The one object a rebuild needs (`stripRowDetail` / `restoreRowDetail`): a folded
+    // group keeps this and gives the painted elements back.
+    const detailOpts = {
       name,
       args,
       content: opts.content,
@@ -5812,7 +5991,8 @@
       // The call's own end, when both halves are known: an image row compares the file's
       // mtime against it to say whether the pixels below are still the ones it was sent.
       since: opts.start != null && opts.ms != null ? opts.start + opts.ms : null,
-    });
+    };
+    paintToolDetail(detail, detailOpts);
     node.appendChild(detail);
     head.addEventListener('click', () => {
       markRowTouched(node);
@@ -5820,6 +6000,7 @@
     });
     node._rowEl = head;
     node._detailEl = detail;
+    node._detailOpts = detailOpts;
     node._name = name;
     node._args = args;
     node._label = toolLabel(name, args, opts.title);
@@ -5989,7 +6170,8 @@
     node._name = name;
     node._args = args;
     node._start = start;
-    paintToolDetail(node._detailEl, { name, args });
+    node._detailOpts = { name, args, since: null };
+    paintToolDetail(node._detailEl, node._detailOpts);
     followActive();
     return node;
   }
@@ -6033,14 +6215,18 @@
     if (head) syncSessionRounds(head, node._name, content, byClass(head, 'tool-elapsed'));
     const detail = node._detailEl || byClass(node, 'tool-detail');
     // The result arrives: the row's detail is painted whole from the settled arguments
-    // and the result, exactly as a repaint of the same item would paint it.
+    // and the result, exactly as a repaint of the same item would paint it. Its rebuild
+    // state rides with it, so a fold can hand the painted elements back and the open can
+    // rebuild them (`stripRowDetail`).
     if (detail && content) {
-      paintToolDetail(detail, {
+      node._detailOpts = {
         name: node._name,
         args: node._args,
         content,
         since: node._start != null && ms != null ? node._start + ms : null,
-      });
+      };
+      node._detailStripped = false;
+      paintToolDetail(detail, node._detailOpts);
       if (detail._paint) detail._paint();
     }
     clearActiveRow(node);
@@ -6282,8 +6468,8 @@ function addBackgroundNotice(item) {
    * window around its newest content instead of the whole log.
    */
   function renderNodeItems(card, items, virtual) {
-    const workEl = card.querySelector('.node-work');
-    const askEl = card.querySelector('.node-ask');
+    const workEl = cardPart(card, 'work');
+    const askEl = cardPart(card, 'ask');
     if (!workEl || !askEl) return;
     // What this card now holds, for the unload decision (`virtMayUnload`), and the fact
     // that it no longer needs a reload — a summary render counts, because something is on
@@ -6377,7 +6563,7 @@ function addBackgroundNotice(item) {
     // (a row the `tree` described and no `path` has filled yet) hides the empty box
     // instead of leaving a padded strip under the question; un-hiding is left to the
     // first append, which is `routeTo`.
-    const workWrap = card.querySelector('.node-work-wrap');
+    const workWrap = cardPart(card, 'workWrap');
     if (workWrap) workWrap.classList.toggle('hidden', workEl.children.length === 0);
     // Now that the rows are painted, a reader who was here before gets their offset
     // back. A locked card is pinned to its newest content by its caller, and
@@ -6407,8 +6593,8 @@ function addBackgroundNotice(item) {
 
   /** Everything in the card except the log: head, the pinned ask, the composer, border. */
   function cardFixedHeight(card) {
-    const head = card.querySelector('.node-head');
-    const ask = card.querySelector('.node-ask');
+    const head = cardPart(card, 'head');
+    const ask = cardPart(card, 'ask');
     const composer = composerEl && composerEl.parentElement === card ? composerEl : null;
     return (
       (head ? head.offsetHeight || 0 : 0) +
@@ -6736,12 +6922,12 @@ function addBackgroundNotice(item) {
     // while the job is in the snapshot (see `syncSharedBadge`).
     syncSharedBadge(card, meta);
     const task = meta && meta.id != null ? bgTaskByCard.get(String(meta.id)) ?? null : null;
-    const itemsEl = card.querySelector('.node-work');
+    const itemsEl = cardPart(card, 'work');
     if (!itemsEl) return;
     // A job card's body is a terminal mirror, not a conversation: the log *is* the
     // body (status row, command, output tail), so it must stay visible even before the
     // first snapshot has anything to show.
-    const workWrap = card.querySelector('.node-work-wrap');
+    const workWrap = cardPart(card, 'workWrap');
     if (workWrap) workWrap.classList.remove('hidden');
     itemsEl.innerHTML = '';
     const job = bgJobOf(meta, task);
@@ -6749,7 +6935,7 @@ function addBackgroundNotice(item) {
     card.classList.toggle('bg-running', running);
     card.classList.toggle('bg-done', !running);
 
-    const statusEl = card.querySelector('.node-status');
+    const statusEl = cardPart(card, 'status');
     if (statusEl) statusEl.textContent = job.statusText;
 
     // The body itself — status row, command, output tail — is the **shared** job body
@@ -6759,11 +6945,11 @@ function addBackgroundNotice(item) {
     }
 
     // Only a live job can be killed.
-    const existing = byClass(card, 'bg-kill');
-    if (running && !existing) {
-      const head = card.querySelector('.node-head');
+    const head = cardPart(card, 'head');
+    const existing = head ? byClass(head, 'bg-kill') : null;
+    if (running && !existing && head) {
       const kill = killBackgroundButton(meta.bgTaskId);
-      const del = head.querySelector('.node-del');
+      const del = byClass(head, 'node-del');
       if (del) head.insertBefore(kill, del); else head.appendChild(kill);
     } else if (!running && existing) {
       existing.remove();
@@ -7024,11 +7210,11 @@ function addBackgroundNotice(item) {
   function applyDeliveredBadge(card, meta) {
     if (!card) return;
     const wanted = !!(meta && meta.delivered && isSidecarKind(meta.kind));
-    let badge = byClass(card, 'node-delivered-badge');
-    if (wanted && !badge) {
+    const head = cardPart(card, 'head');
+    let badge = head ? byClass(head, 'node-delivered-badge') : null;
+    if (wanted && !badge && head) {
       badge = el('span', 'node-delivered-badge', tr('Delivered'));
-      const head = card.querySelector('.node-head');
-      const status = head.querySelector('.node-status');
+      const status = byClass(head, 'node-status');
       if (status) head.insertBefore(badge, status); else head.appendChild(badge);
     } else if (!wanted && badge) {
       badge.remove();
@@ -7058,12 +7244,12 @@ function addBackgroundNotice(item) {
   function syncSharedBadge(card, meta) {
     if (!card) return;
     const wanted = !!(meta && meta.kind === 'bg' && meta.bgDetached === true);
-    let badge = byClass(card, 'node-shared-badge');
-    if (wanted && !badge) {
+    const head = cardPart(card, 'head');
+    let badge = head ? byClass(head, 'node-shared-badge') : null;
+    if (wanted && !badge && head) {
       badge = el('span', 'node-shared-badge', tr('Global job'));
       badge.title = globalJobTitle();
-      const head = card.querySelector('.node-head');
-      const status = head.querySelector('.node-status');
+      const status = byClass(head, 'node-status');
       if (status) head.insertBefore(badge, status); else head.appendChild(badge);
     } else if (!wanted && badge) {
       badge.remove();
@@ -7092,14 +7278,14 @@ function addBackgroundNotice(item) {
    */
   function syncAgentBadge(card, meta) {
     if (!card || !meta || meta.kind !== 'agent') return;
-    const head = card.querySelector('.node-head');
+    const head = cardPart(card, 'head');
     if (!head) return;
     const write = meta.agentWrite === true;
     const label = write ? tr('Sub-agent') : tr('Research sub-agent');
-    let badge = byClass(card, 'node-agent-badge');
+    let badge = byClass(head, 'node-agent-badge');
     if (!badge) {
       badge = el('span', 'node-agent-badge', label);
-      const status = head.querySelector('.node-status');
+      const status = byClass(head, 'node-status');
       if (status) head.insertBefore(badge, status); else head.appendChild(badge);
     } else if (badge.textContent !== label) {
       badge.textContent = label;
@@ -7128,14 +7314,14 @@ function addBackgroundNotice(item) {
     const windowStart = !!(meta && meta.contextBaseId && meta.contextBaseId === meta.id);
     const compress = !!meta && meta.role === 'compress';
     const label = compress ? tr('Context compression') : tr('New context');
-    let badge = byClass(card, 'node-ctx-badge');
-    if (windowStart && !badge) {
+    const head = cardPart(card, 'head');
+    let badge = head ? byClass(head, 'node-ctx-badge') : null;
+    if (windowStart && !badge && head) {
       badge = el('span', 'node-ctx-badge', label);
       badge.title = compress
         ? tr('This node compresses the window above it; the window below it starts from the handoff it writes')
         : tr('This node starts a new context window; the branch above it is not sent to the model any more');
-      const head = card.querySelector('.node-head');
-      const status = head.querySelector('.node-status');
+      const status = byClass(head, 'node-status');
       if (status) head.insertBefore(badge, status); else head.appendChild(badge);
     } else if (!windowStart && badge) {
       badge.remove();
@@ -7217,7 +7403,7 @@ function addBackgroundNotice(item) {
    */
   function setCardUsage(card, usage, pct) {
     if (!card) return null;
-    const bar = byClass(card, 'node-usage');
+    const bar = cardPart(card, 'usage');
     if (!bar) return null;
     if (!usage) {
       bar._usage = undefined;
@@ -7246,7 +7432,7 @@ function addBackgroundNotice(item) {
    * first thinking row onwards instead of appearing out of nowhere when the usage lands.
    */
   function showUsagePlaceholder(card) {
-    const bar = card && byClass(card, 'node-usage');
+    const bar = cardPart(card, 'usage');
     if (!bar) return null;
     bar._usage = undefined;
     bar.classList.remove('hidden');
@@ -7317,6 +7503,7 @@ function addBackgroundNotice(item) {
     // A **resume** window has none: its branch is the compression chain's, and the host
     // refuses to delete it on its own (`docs/agents/invariants/compress-node.md` §5). The
     // compression node above it keeps its 🗑, and deleting it takes this window with it.
+    let delEl = null;
     if (!meta || meta.role !== 'resume') {
       const del = el('button', 'node-del', '🗑');
       del.title = tr('Delete this branch — this turn and everything below it');
@@ -7325,6 +7512,7 @@ function addBackgroundNotice(item) {
         vscode.postMessage({ type: 'deleteBranch', id });
       });
       head.appendChild(del);
+      delEl = del;
     }
     card.appendChild(head);
     // A window-starting node carries its context marker from the moment its card
@@ -7388,6 +7576,22 @@ function addBackgroundNotice(item) {
     const handle = el('div', 'node-resize');
     handle.title = tr('Drag to resize');
     card.appendChild(handle);
+
+    // Every part of the card exists now, so one lookup each is all a repaint will ever
+    // need (see `cardPart`): a `tree` message re-describes every card, and a long turn's
+    // card holds thousands of elements for every selector to walk.
+    cacheCardParts(card, {
+      head,
+      status,
+      del: delEl,
+      ask,
+      body,
+      work,
+      workWrap,
+      excerpt,
+      usage: usageBar,
+      loading,
+    });
 
     // The log's scroll + green lock dot. A live turn follows its own output (locked); a
     // finished node starts unlocked so it scrolls freely.
@@ -7489,7 +7693,21 @@ function addBackgroundNotice(item) {
     return perfNow() - lastViewMoveAt < VIEW_MOVE_MS;
   }
 
-  /** The camera moved (drag, wheel, autoscroll or pinch): hold the expensive work. */
+  /**
+   * The camera moved (drag, wheel, autoscroll or pinch): hold the expensive work.
+   *
+   * The composited layer is taken here and **handed back** `PAN_SETTLE_MS` after the last
+   * move, and that lifetime is load-bearing. Keeping the layer across gestures was tried
+   * (2026-11-23) and it does remove the cost it was aimed at — every pan on a
+   * `dom=50967` session carried one long task of about 265 ms, and with the layer kept
+   * they all disappeared — but the reader pays for it: a composited layer keeps the raster
+   * the compositor made, so at a zoom it never rastered for, the whole tree stays soft
+   * (node text and the composer included), and the stale layer's own bounds are what made
+   * the composer stop taking clicks. A remove-and-retake one frame apart did not produce a
+   * fresh raster on this engine. **Sharp text at rest needs the canvas to be painted on the
+   * main thread at the real scale**, which is what handing the layer back does; so the
+   * per-gesture cost stands until the tree itself is smaller, not until the hint changes.
+   */
   function noteViewMove() {
     lastViewMoveAt = perfNow();
     // The composited layer exists for the gesture only (see `body.panning` in the
@@ -8309,7 +8527,7 @@ function addBackgroundNotice(item) {
     const id = card._nodeId;
     // The work log is the scroller this path opens at its end; the answer zone
     // is filled — and opened at its top — by `renderNodeItems` itself.
-    const itemsEl = card.querySelector('.node-work');
+    const itemsEl = cardPart(card, 'work');
     const finished = (treeNodes[id] || {}).status !== 'running';
     renderNodeItems(card, items || [], finished);
     card._itemsRendered = true;
@@ -8440,10 +8658,10 @@ function addBackgroundNotice(item) {
       card._monitorCap = card.style.maxHeight;
       card.style.maxHeight = '';
     }
-    const askEl = card.querySelector('.node-ask');
-    const workEl = card.querySelector('.node-work');
-    const workWrap = card.querySelector('.node-work-wrap');
-    const excerptEl = card.querySelector('.node-excerpt');
+    const askEl = cardPart(card, 'ask');
+    const workEl = cardPart(card, 'work');
+    const workWrap = cardPart(card, 'workWrap');
+    const excerptEl = cardPart(card, 'excerpt');
     // The fill path is `expandedCard`'s, for the same reason it is there: a sidecar ships
     // no transcript in the `tree` / `path` payload (only `itemCount`), and a monitor needs
     // its tail — so the one-shot ask has to be made from here too. A card that only ever
@@ -8505,10 +8723,10 @@ function addBackgroundNotice(item) {
       card._monitorCap = null;
     }
     card.classList.toggle('active', id === treeActiveId);
-    const askEl = card.querySelector('.node-ask');
-    const workEl = card.querySelector('.node-work');
-    const workWrap = card.querySelector('.node-work-wrap');
-    const excerptEl = card.querySelector('.node-excerpt');
+    const askEl = cardPart(card, 'ask');
+    const workEl = cardPart(card, 'work');
+    const workWrap = cardPart(card, 'workWrap');
+    const excerptEl = cardPart(card, 'excerpt');
     // Populate from the path items, or (agent nodes) their own transcript; a
     // freshly-streamed node is filled incrementally, so never wipe it here. A source
     // that is a *summary* renders exactly like the log and is recorded as one
@@ -8596,9 +8814,9 @@ function addBackgroundNotice(item) {
     // box it was skipped with.
     if (card.classList.contains('expanded') || card.classList.contains('monitor')) cvWakeForMeasure(card);
     card.classList.remove('expanded', 'active');
-    const askEl = card.querySelector('.node-ask');
-    const workWrap = card.querySelector('.node-work-wrap');
-    const excerptEl = card.querySelector('.node-excerpt');
+    const askEl = cardPart(card, 'ask');
+    const workWrap = cardPart(card, 'workWrap');
+    const excerptEl = cardPart(card, 'excerpt');
     excerptEl.textContent = meta.preview || meta.title || '';
     // Both go: a collapsed card is its head plus the one-line preview.
     askEl.classList.add('hidden');
@@ -8610,11 +8828,11 @@ function addBackgroundNotice(item) {
     const card = id ? nodeEls[id] : null;
     // The routed transcript is the card's log — the one scroller, which is where every
     // row (and the final answer) lives.
-    messagesEl = card ? card.querySelector('.node-work') : null;
+    messagesEl = card ? cardPart(card, 'work') : null;
     // The run of steps a card had open is that card's own state, so the flow's open
     // group follows the log it is bound to.
     openSteps = (card && card._openGroup) || null;
-    promptEl = card ? card.querySelector('.node-ask') : null;
+    promptEl = card ? cardPart(card, 'ask') : null;
     // The send pane lives at the bottom of the checked-out node's card, and only
     // there: a sub-agent branch is read-only (driven by the main agent through
     // spawn_agents / send_agent_message), and a session with no active node has
@@ -8638,7 +8856,7 @@ function addBackgroundNotice(item) {
   function applyNodeUpdate(msg) {
     const card = nodeEls[msg.id];
     if (card) {
-      const statusEl = card.querySelector('.node-status');
+      const statusEl = cardPart(card, 'status');
       if (statusEl && msg.status) {
         statusEl.textContent = statusLabel(msg.status);
         statusEl.dataset.status = msg.status;
@@ -8713,10 +8931,12 @@ function addBackgroundNotice(item) {
     const id = meta && meta.id;
     // `byClass`, not `querySelector`: a miss must be observable (the offline
     // webview checker's DOM stub answers a plain-class miss with a shared stub).
-    const btn = byClass(card, 'node-continue');
-    const stop = byClass(card, 'node-stop');
+    // Scoped to the **head**, where every button this function owns lives: the badge pair
+    // and the buttons are ten elements of a card that may hold ten thousand.
+    const head = cardPart(card, 'head');
+    const btn = head ? byClass(head, 'node-continue') : null;
+    const stop = head ? byClass(head, 'node-stop') : null;
     const positionButton = (button) => {
-      const head = byClass(card, 'node-head');
       // Keep the delete button at the far right of the head.
       const del = head ? byClass(head, 'node-del') : null;
       if (!head) {
@@ -8878,7 +9098,7 @@ function addBackgroundNotice(item) {
    * back the moment something is written into it.
    */
   function showWorkLog(card) {
-    const wrap = card && card.querySelector('.node-work-wrap');
+    const wrap = cardPart(card, 'workWrap');
     if (wrap) wrap.classList.remove('hidden');
   }
 
@@ -8911,7 +9131,7 @@ function addBackgroundNotice(item) {
       return;
     }
     const card = nodeEls[nodeId];
-    const itemsEl = card ? card.querySelector('.node-work') : null;
+    const itemsEl = cardPart(card, 'work');
     if (!itemsEl) {
       // A node the tree does not have (the host streamed into a card this webview
       // never created): counted, and reported once per node.
@@ -8931,7 +9151,7 @@ function addBackgroundNotice(item) {
     const prevNode = routingNodeId;
     const prevOpen = openSteps;
     messagesEl = itemsEl;
-    promptEl = card.querySelector('.node-ask');
+    promptEl = cardPart(card, 'ask');
     // The routed append continues the run that card already has open — two nodes can
     // stream at once, so the group is per card and follows the log it is bound to.
     openSteps = card._openGroup || null;
@@ -8972,17 +9192,20 @@ function addBackgroundNotice(item) {
     // so its rows stay live (the thinking row open, the follow light on).
     card.classList.add('agent');
     card.classList.add('expanded');
-    card.querySelector('.node-work-wrap').classList.remove('hidden');
+    const workWrap = cardPart(card, 'workWrap');
+    if (workWrap) workWrap.classList.remove('hidden');
     showWorkLog(card);
     setCardScrollLock(card, true);
-    const head = card.querySelector('.node-head');
+    const head = cardPart(card, 'head');
     syncAgentBadge(card, { kind: 'agent', agentWrite: msg.write });
-    let info = card.querySelector('.node-agent-info');
+    let info = (head ? byClass(head, 'node-agent-info') : null) || byClass(card, 'node-agent-info');
     if (!info) {
       info = el('span', 'node-agent-info', '');
       // Keep the delete button at the far right of the head.
-      const del = head.querySelector('.node-del');
-      if (del) head.insertBefore(info, del); else head.appendChild(info);
+      const del = head ? byClass(head, 'node-del') : null;
+      if (head && del) head.insertBefore(info, del);
+      else if (head) head.appendChild(info);
+      else card.appendChild(info);
     }
     // The caption names the model the way a human does — `modelName` is the display form
     // the host resolved (`cardDisplayName`), while `model` is the card's **id**, an opaque
@@ -8992,21 +9215,23 @@ function addBackgroundNotice(item) {
     info.title = tr('d{0} · {1} · {2}', msg.depth || 1, msg.model || '', msg.write ? tr('write') : tr('ro'));
     // The run's duration, next to the SUB line and left of the delete button: the
     // host hands over the start clock, the chip ticks it locally.
-    syncElapsed(head, 'node-agent-elapsed', msg.startedAt, null, head.querySelector('.node-del'));
+    syncElapsed(head, 'node-agent-elapsed', msg.startedAt, null, head ? byClass(head, 'node-del') : null);
     if (treeNodes[msg.id]) {
       treeNodes[msg.id].agentStartedAt = msg.startedAt;
       treeNodes[msg.id].agentElapsedMs = undefined;
       treeNodes[msg.id].agentStatus = 'running';
     }
-    if (!card.querySelector('.node-kill')) {
+    if (!(head ? byClass(head, 'node-kill') : null)) {
       const kill = el('button', 'node-kill', '✕');
       kill.title = tr('Kill this sub-agent');
       kill.addEventListener('click', (ev) => {
         ev.stopPropagation();
         vscode.postMessage({ type: 'killAgent', id: msg.id });
       });
-      const del = head.querySelector('.node-del');
-      if (del) head.insertBefore(kill, del); else head.appendChild(kill);
+      const del = head ? byClass(head, 'node-del') : null;
+      if (head && del) head.insertBefore(kill, del);
+      else if (head) head.appendChild(kill);
+      else card.appendChild(kill);
     }
     relayout();
   }
@@ -9019,7 +9244,7 @@ function addBackgroundNotice(item) {
       // Its run is over: the finalize settles the rows (the thinking row to its one
       // line, the follow light released below).
       routeTo(msg.id, () => finalizeStreamingAnswer());
-      const statusEl = card.querySelector('.node-status');
+      const statusEl = cardPart(card, 'status');
       if (statusEl) {
         // A run that was neither clean nor an error (`killed`) reads as interrupted,
         // exactly as it did before the label went through `statusLabel`.
@@ -9027,7 +9252,8 @@ function addBackgroundNotice(item) {
         statusEl.textContent = statusLabel(shown);
         statusEl.dataset.status = shown;
       }
-      const kill = card.querySelector('.node-kill');
+      const agentHead = cardPart(card, 'head');
+      const kill = agentHead ? byClass(agentHead, 'node-kill') : null;
       if (kill) kill.remove();
       // Its response finished: release the follow light so it can be read.
       setCardScrollLock(card, false);
@@ -9041,11 +9267,11 @@ function addBackgroundNotice(item) {
       }
       // The run is over, so the chip stops where the host says it stopped — the
       // local tick would otherwise keep counting into a card that reads `done`.
-      syncElapsed(card.querySelector('.node-head'), 'node-agent-elapsed', null, msg.elapsedMs, card.querySelector('.node-del'));
+      syncElapsed(cardPart(card, 'head'), 'node-agent-elapsed', null, msg.elapsedMs, cardPart(card, 'del'));
       if (msg.summary) {
         // Sub-agent cards get a one-line result footer (the card footer no
         // longer carries token/cache counts — the transcript's usage line does).
-        let summaryEl = card.querySelector('.node-summary');
+        let summaryEl = directChild(card, 'node-summary');
         if (!summaryEl) {
           summaryEl = el('div', 'node-summary');
           // Keep the footer above the composer when this card hosts it.
@@ -9435,7 +9661,7 @@ function relayout() {
       const card = nodeEls[id];
       const n = treeNodes[id];
       if (card) {
-        const statusEl = card.querySelector('.node-status');
+        const statusEl = cardPart(card, 'status');
         if (statusEl) statusEl.textContent = statusLabel(n.status);
         syncContinueButton(card, n);
         // A repaint never leaves an editor (or a stale textarea) behind, and the
@@ -9505,11 +9731,11 @@ function relayout() {
       if (meta.kind === 'agent' || meta.agentStartedAt != null || meta.agentElapsedMs != null) {
         const agentLive = meta.agentStatus === 'running' && typeof meta.agentStartedAt === 'number';
         syncElapsed(
-          nodeEls[id].querySelector('.node-head'),
+          cardPart(nodeEls[id], 'head'),
           'node-agent-elapsed',
           agentLive ? meta.agentStartedAt : null,
           !agentLive && typeof meta.agentElapsedMs === 'number' ? meta.agentElapsedMs : null,
-          nodeEls[id].querySelector('.node-del'),
+          cardPart(nodeEls[id], 'del'),
         );
       }
     }
@@ -9622,11 +9848,11 @@ function relayout() {
       if (meta.kind === 'agent' || meta.agentStartedAt != null || meta.agentElapsedMs != null) {
         const agentLive = meta.agentStatus === 'running' && typeof meta.agentStartedAt === 'number';
         syncElapsed(
-          nodeEls[id].querySelector('.node-head'),
+          cardPart(nodeEls[id], 'head'),
           'node-agent-elapsed',
           agentLive ? meta.agentStartedAt : null,
           !agentLive && typeof meta.agentElapsedMs === 'number' ? meta.agentElapsedMs : null,
-          nodeEls[id].querySelector('.node-del'),
+          cardPart(nodeEls[id], 'del'),
         );
       }
     }
@@ -9793,6 +10019,13 @@ function relayout() {
     if (card) {
       cancelUnload(card);
       card._itemsDeferred = null;
+      // The skip book holds its cards by element, so a card that leaves the tree has to
+      // leave it too: `cvSkipped` / `cvPending` were only ever pruned by a wake, and a
+      // deleted branch is never woken. The card, its held box and its whole detached
+      // subtree stayed reachable from those two sets for the life of the document.
+      if (cvSkipped) cvSkipped.delete(card);
+      if (cvPending) cvPending.delete(card);
+      card._cvWant = null;
       if (virtLoadObserver) virtLoadObserver.unobserve(card);
       if (virtUnloadObserver) virtUnloadObserver.unobserve(card);
     }
@@ -12203,8 +12436,8 @@ function relayout() {
    */
   function findMarkText(card) {
     if (!card) return;
-    findMarkZone(card.querySelector && card.querySelector('.node-ask'));
-    findMarkZone(card.querySelector && card.querySelector('.node-work'));
+    findMarkZone(cardPart(card, 'ask'));
+    findMarkZone(cardPart(card, 'work'));
   }
 
   /**

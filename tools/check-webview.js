@@ -5907,10 +5907,13 @@ if (contextLabel !== 'ctx 50%') {
   };
   const toolIdsIn = (group) => {
     const body = bodyOf(group);
+    return toolRowsIn(group).map((row) => (row.dataset || {}).id);
+  };
+  const toolRowsIn = (group) => {
+    const body = bodyOf(group);
     return Array.prototype.slice
       .call((body && body.children) || [])
-      .filter((row) => (row.dataset || {}).kind === 'tool')
-      .map((row) => (row.dataset || {}).id);
+      .filter((row) => (row.dataset || {}).kind === 'tool');
   };
   /** Every assistant row anywhere under the log, with the container it sits in. */
   const assistantRows = (element, into) => {
@@ -6010,6 +6013,26 @@ if (contextLabel !== 'ctx 50%') {
           problems.push(`group ${i + 1} of a finished turn is still open — each group tucks itself when the turn ends`);
         }
       }
+      // …and a folded group hands its rows' **details** back, because those are where a
+      // card's weight is (a code surface paints its page even inside a `display: none`
+      // body). The rows themselves stay: same elements, same ids, same count on the header.
+      // The sandbox's `textContent = ''` does not detach children, so the pinned fact is the
+      // row's own state (`_detailStripped`), plus the paint closure the strip drops.
+      const detailOfRow = (row) => (row ? findByClass(row, 'tool-detail') : null);
+      for (const [i, group] of groups.entries()) {
+        for (const row of toolRowsIn(group)) {
+          const detail = detailOfRow(row);
+          if (!detail || row._detailStripped !== true || detail._paint) {
+            problems.push(
+              `tool row ${JSON.stringify((row.dataset || {}).id)} of folded group ${i + 1} still holds its detail ` +
+                `(stripped=${row._detailStripped} paint=${typeof (detail || {})._paint}) — a folded group gives it ` +
+                'back (the row keeps only the few facts its rebuild needs)',
+            );
+          }
+        }
+      }
+      const reopenRow = groups[0] ? toolRowsIn(groups[0])[0] : null;
+      const reopenDetail = detailOfRow(reopenRow);
       // A click is per group: the first one opens without touching the second.
       if (groups.length === 2 && clickHead(groups[0])) {
         if (groups[0].classList.contains('steps-folded')) {
@@ -6017,6 +6040,15 @@ if (contextLabel !== 'ctx 50%') {
         }
         if (!groups[1].classList.contains('steps-folded')) {
           problems.push('opening one steps group folded another one with it — each group has its own fold state');
+        }
+        // The detail comes back on the **same** row element, rebuilt (the reader's click on
+        // a step still opens the element that was there all along).
+        if (reopenRow && (toolRowsIn(groups[0])[0] !== reopenRow || !reopenDetail)) {
+          problems.push('opening a folded group replaced its tool rows instead of restoring their details');
+        } else if (reopenRow && (reopenRow._detailStripped || typeof reopenDetail._paint !== 'function')) {
+          problems.push(
+            'opening a folded group did not rebuild its tool row details — a step the reader opens would read as empty',
+          );
         }
       }
     }
@@ -6413,7 +6445,10 @@ if (contextLabel !== 'ctx 50%') {
     }
   }
 
-  notes.push('steps groups: one per run, the text between them in the flow, each group folded and lazy on its own');
+  notes.push(
+    'steps groups: one per run, the text between them in the flow, each group folded and lazy on its own, a folded ' +
+      'group hands its step details back and the click rebuilds them on the same rows',
+  );
   notes.push('a group is held open by the thinking row the reader is reading, and folds the moment they close it');
   notes.push('a response ends at the next tool call: its markdown is rendered and the run above it folds');
   notes.push('a turn that answered only with its reasoning: a banner, then the thinking in the flow (live and repaint)');
