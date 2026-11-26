@@ -173,6 +173,31 @@
   let treeRootId = null;
   let treeActiveId = null;
   let activePathSet = new Set();
+  /**
+   * How many cards at the **end** of the active path stay expanded, counted back from the
+   * focused node. The rest of the path is collapsed, and a collapsed card does not keep its
+   * log (`releaseCollapsedItems`).
+   *
+   * WHY THE PATH NEEDS A BOUND. The path is the reading surface, so every one of its cards
+   * used to be expanded, and every expanded card keeps its rows and its answers. Measured on
+   * a real session that had run for two hours (`perf-41848.log`, build 0.7.2): `dom` climbed
+   * 10,072 → 17,642 as the card count went 88 → 116 and the expanded count 48 → 70, and the
+   * pans followed it (295 pans, 278 of them carrying a long task, mean worst frame 147 ms).
+   * The per-card weight is already bounded (a folded group hands its step details back); what
+   * grew without bound was **how many cards were open at once**. Six is the focused card, the
+   * turn it continues from, and the few above it that a reader is still following.
+   */
+  const PATH_EXPANDED_TAIL = 6;
+  /** The ids of the last {@link PATH_EXPANDED_TAIL} entries of one ordered path. */
+  function pathExpandedTail(orderedIds) {
+    const ids = orderedIds || [];
+    const keep = new Set();
+    const from = Math.max(0, ids.length - PATH_EXPANDED_TAIL);
+    for (let i = from; i < ids.length; i++) keep.add(ids[i]);
+    return keep;
+  }
+  /** The cards of the path that render expanded (see `PATH_EXPANDED_TAIL`). */
+  let pathExpandedSet = new Set();
   let pathNodes = Object.create(null);   // id -> { status, items }
   // Agent-child connector routing table from the last layout (media/tree.js
   // `cells`): id -> { col, row, busX, chanX, corrY, ... }. drawEdges() routes each
@@ -502,6 +527,16 @@
    * One frame per animation frame while a gesture runs: the gaps between frames (a
    * stutter *is* a long frame) and the wait an event served by that frame paid. The loop
    * exists only while a gesture does, so it can never keep an idle window from idling.
+   *
+   * **And it measures the frame's own rendering.** A gesture line can say a frame took
+   * 85 ms while its handler took 1 ms and the DOM did not move (`mutations=0`), and the two
+   * readings left are the engine's style/layout/paint for that frame or a task that never
+   * entered the frame at all. The split needs no observer: a `setTimeout(0)` queued **inside**
+   * the rAF callback runs after the frame's rendering steps, so `timeout − callback` is that
+   * frame's render work (`render=` on the line). It costs one timer per frame while a gesture
+   * runs, and nothing at rest. LoAF would say the same thing in one field, but on this engine
+   * it accepts the observer and delivers nothing (`boot … loaf=on`, zero entries), so this is
+   * the reading that exists.
    */
   function perfGestureTick() {
     const g = perfPan || perfTyping;
@@ -519,6 +554,37 @@
       g.last = now;
       g.frames++;
       if (gap > g.worst) g.worst = gap;
+      // The frame's rendering, from the inside (see the note above). A frame that renders
+      // nothing answers in well under a millisecond, which is itself the finding.
+      const frameAt = g.frames;
+      setTimeout(() => {
+        const render = perfNow() - now;
+        if (render > g.renderMs) {
+          g.renderMs = render;
+          g.renderFrame = frameAt;
+        }
+      }, 0);
+      // …and its **style + layout**, forced: reading a layout property right here flushes
+      // whatever the camera write invalidated, so the read's duration is that work. A clean
+      // document answers in microseconds, which is what turns "the frame rendered for 80 ms"
+      // into either "layout" or "paint". Only a camera gesture pays for it: a typing burst
+      // forces a layout per keystroke frame, which is exactly the latency a probe may not add.
+      if (g.probeLayout) {
+        const layoutAt = perfNow();
+        let box = 0;
+        try {
+          box = treeCanvas.offsetHeight || 0;
+        } catch (err) {
+          /* a booting document has no canvas */
+        }
+        if (box) {
+          const layout = perfNow() - layoutAt;
+          if (layout > g.layoutMs) {
+            g.layoutMs = layout;
+            g.layoutFrame = frameAt;
+          }
+        }
+      }
       if (g.pendingAt != null) {
         const latency = now - g.pendingAt;
         g.pendingAt = null;
@@ -547,6 +613,15 @@
       pendingAt: null,
       frames: 0,
       worst: 0,
+      /** The worst frame's own render work, and which frame it was (see `perfGestureTick`). */
+      renderMs: 0,
+      renderFrame: 0,
+      /** The worst forced style+layout of the gesture, and which frame it was. */
+      layoutMs: 0,
+      layoutFrame: 0,
+      // Only a camera gesture forces a layout to measure it (see `perfGestureTick`): a typing
+      // burst would pay a layout per keystroke frame, which is the one cost a probe may not add.
+      probeLayout: kind === 'pan' || kind === 'autoscroll',
       longTasks: 0,
       longTaskMs: 0,
       mutations: 0,
@@ -721,10 +796,27 @@
             (g.latencyN ? Math.round(g.latencySum / g.latencyN) : 0) + '/' + Math.round(g.latencyMax),
           frames: g.frames,
           worstFrame: Math.round(g.worst),
+          // The frame's own rendering (style/layout/paint) and which frame it was, measured
+          // from inside the frame: `worstFrame` says a frame was slow, this says whether the
+          // engine was drawing in it (see `perfGestureTick`).
+          render: Math.round(g.renderMs) + '@' + g.renderFrame,
+          // …and the style+layout half of it, forced on a camera gesture. `layout ≈ render`
+          // means layout; `layout` near zero with a large `render` means paint.
+          layout: Math.round(g.layoutMs) + '@' + g.layoutFrame,
           longTasks: g.longTasks,
           longTaskMs: Math.round(g.longTaskMs),
           mutations: g.mutations,
           host,
+          // The composited layer's own life (see `takeCanvasLayer` / `dropCanvasLayer`):
+          // `layer=up` says this gesture did not have to build it, and `builds=` is the
+          // document's running count, so "a pan stopped rebuilding the layer" is one glance.
+          layer: layerZoom == null ? 'none' : 'up',
+          builds: layerBuilds,
+          // Which cards hold the document's elements: the same readout the surface sample
+          // carries, asked once per **pan** (the only gesture whose cost tracks the tree) and
+          // reused from the last sample otherwise. A pan's close is a fine moment to pay for
+          // it: the gesture is over.
+          fat: g.kind === 'pan' ? perfFatCards() : fatCache,
         },
         loaf,
         perfGestureSurface(),
@@ -6476,6 +6568,8 @@ function addBackgroundNotice(item) {
     // screen again.
     card._itemCount = (items || []).length;
     card._itemsUnloaded = false;
+    // A log that is back is not a collapsed card's log any more (`releaseCollapsedItems`).
+    card._itemsCollapsed = false;
     // Its content is being replaced: a skipped card's remembered box is the old content.
     cvWakeForMeasure(card);
     // The settle stamp of this render (see `virtMayUnload`), and the decay of a hold the
@@ -7678,12 +7772,26 @@ function addBackgroundNotice(item) {
   // wait; one timer, a quarter second after the last movement, lets everything resume.
   const VIEW_MOVE_MS = 250;
   const DEFERRED_RENDER_BATCH = 3;
-  /** How long the composited-layer hint outlives the last camera move (see `body.panning`). */
+  /**
+   * How long the camera has to be quiet before the composited layer is judged (see
+   * `dropCanvasLayer`).
+   */
   const PAN_SETTLE_MS = 200;
   let lastViewMoveAt = -1e9;
   let viewIdleTimer = null;
   let deferredItemsTimer = null;
   let panClassTimer = null;
+  /**
+   * The zoom the canvas' composited layer was **built at**, or `null` while no layer is up.
+   *
+   * It is written once, when the layer is taken, and never refreshed while the layer is up:
+   * that was the bookkeeping bug of the first attempt at keeping the layer (2026-11-23) — a
+   * `takeCanvasLayer()` on every move overwrote it with the *new* scale while the layer still
+   * held the old raster, so the settle saw nothing to fix and the tree stayed soft for good.
+   */
+  let layerZoom = null;
+  /** How many times this document has built the layer (a readout, never a behaviour). */
+  let layerBuilds = 0;
 
   /** Is the camera still settling from a move? */
   function viewMoving() {
@@ -7691,30 +7799,58 @@ function addBackgroundNotice(item) {
   }
 
   /**
-   * The camera moved (drag, wheel, autoscroll or pinch): hold the expensive work.
+   * Take the canvas' own composited layer, if it is not up already.
    *
-   * The composited layer is taken here and **handed back** `PAN_SETTLE_MS` after the last
-   * move, and that lifetime is load-bearing. Keeping the layer across gestures was tried
-   * (2026-11-23) and it does remove the cost it was aimed at — every pan on a
-   * `dom=50967` session carried one long task of about 265 ms, and with the layer kept
-   * they all disappeared — but the reader pays for it: a composited layer keeps the raster
-   * the compositor made, so at a zoom it never rastered for, the whole tree stays soft
-   * (node text and the composer included), and the stale layer's own bounds are what made
-   * the composer stop taking clicks. A remove-and-retake one frame apart did not produce a
-   * fresh raster on this engine. **Sharp text at rest needs the canvas to be painted on the
-   * main thread at the real scale**, which is what handing the layer back does; so the
-   * per-gesture cost stands until the tree itself is smaller, not until the hint changes.
+   * WHY IT OUTLIVES THE GESTURE. A pan at a constant zoom used to build the layer on its
+   * first move and throw it away `PAN_SETTLE_MS` after the last one, so **every** gesture
+   * paid for it: on a 51k-element session that was one long task of about 265 ms in 101 of
+   * 116 pans, and after the tree was made smaller (path tail, handed-back details) the same
+   * shape remained at 95–113 ms in 13 of 13 pans (`perf-13296.log`). The hint therefore
+   * stays: a camera move builds it once, and only a move that changed the **scale** hands it
+   * back (`dropCanvasLayer`), because a composited layer keeps the raster it was built at.
    */
+  function takeCanvasLayer() {
+    try {
+      if (layerZoom != null) return;
+      document.body.classList.add('panning');
+      layerZoom = zoom;
+      layerBuilds++;
+    } catch (err) {
+      /* a layer we could not take costs a frame, never the gesture */
+    }
+  }
+
+  /**
+   * Hand the layer back, so the canvas is painted on the main thread again **at the real
+   * scale**. This is the whole reason the layer's lifetime is not simply "always on": a layer
+   * that outlived a zoom keeps the raster it was built at (soft text everywhere, and its own
+   * stale bounds stop the composer taking clicks), and re-taking it one frame apart does not
+   * make this engine raster again. So a zoom ends with no layer, and the next gesture builds
+   * one at the scale the view settled on.
+   */
+  function dropCanvasLayer() {
+    try {
+      if (layerZoom == null) return;
+      layerZoom = null;
+      document.body.classList.remove('panning');
+    } catch (err) {
+      /* a class that cannot be set costs a frame, never the pan */
+    }
+  }
+
+  /** The camera moved (drag, wheel, autoscroll or pinch): hold the expensive work. */
   function noteViewMove() {
     lastViewMoveAt = perfNow();
-    // The composited layer exists for the gesture only (see `body.panning` in the
-    // stylesheet): smooth while moving, repainted at the real scale when the view settles.
+    // Smooth while moving (see `body.panning` in the stylesheet). The layer is kept across
+    // gestures and handed back only when this move changed the scale (the settle below).
     try {
-      document.body.classList.add('panning');
+      takeCanvasLayer();
       if (panClassTimer != null) clearTimeout(panClassTimer);
       panClassTimer = setTimeout(() => {
         panClassTimer = null;
-        document.body.classList.remove('panning');
+        // Settled. A pan keeps the layer (the next gesture must not rebuild it); a zoom
+        // hands it back, because the tree has to be painted at the new scale.
+        if (layerZoom != null && Math.abs(layerZoom - zoom) > 1e-6) dropCanvasLayer();
       }, PAN_SETTLE_MS);
     } catch (err) {
       /* a class that cannot be set costs a frame, never the pan */
@@ -8819,6 +8955,60 @@ function addBackgroundNotice(item) {
     askEl.classList.add('hidden');
     workWrap.classList.add('hidden');
     excerptEl.classList.remove('hidden');
+    // …and the log itself goes with them (see `releaseCollapsedItems`): a card showing one
+    // line does not keep a turn's rows behind a `display: none`.
+    releaseCollapsedItems(card);
+  }
+
+  /**
+   * A **collapsed** card hands its log back, and gets it again when it is expanded.
+   *
+   * WHY. Collapsing used to hide the log and nothing more, so the tree's element count grew
+   * with every turn the reader had ever *seen* rather than with what they can read. That is
+   * the shape that made a two-hour session climb to `dom=17,642` on 116 cards
+   * (`perf-41848.log`) with the pans at 147 ms mean. The path is bounded now
+   * (`PATH_EXPANDED_TAIL`), and this is the other half of that rule: what leaves the path's
+   * edge costs a head and one line, not a transcript.
+   *
+   * It is *not* `unloadCardItems`. That one keeps a placeholder box and re-asks as soon as the
+   * card comes within the load margin, because a card far away must not move the tree; a
+   * collapsed card is small on purpose, so this one drops the box and lets the layout
+   * re-place around it, and the one-shot ask waits for the **expansion** (`expandedCard` posts
+   * it, `_itemsCollapsed` is what tells that path the log is gone).
+   *
+   * Refused, and the card keeps what it has, for: a running node (its stream is appending into
+   * that log), the card that hosts the composer, a card holding the document's focus or a
+   * selection, and a log too short to be worth a round trip (`VIRT_UNLOAD_MIN_ITEMS`).
+   */
+  function releaseCollapsedItems(card) {
+    if (!card || !card._nodeId) return false;
+    if (card._itemsCollapsed || !card._itemsRendered) return false;
+    const id = card._nodeId;
+    if (runningNodes.has(id)) return false;
+    if (composerHost === card) return false;
+    if ((card._itemCount || 0) < VIRT_UNLOAD_MIN_ITEMS) return false;
+    try {
+      if (document.activeElement && card.contains(document.activeElement)) return false;
+      const selection = typeof window.getSelection === 'function' ? window.getSelection() : null;
+      if (selection && selection.anchorNode && card.contains(selection.anchorNode)) return false;
+    } catch (err) {
+      /* no selection API: the other refusals still hold */
+    }
+    // The log's own rows are what made the card big; the ask goes with them (`renderNodeItems`
+    // clears both, and `expandedCard` puts the question back from the card's stored text).
+    renderNodeItems(card, [], false);
+    card._itemsRendered = false;
+    card._itemsSummary = false;
+    card._itemsRequested = false;
+    card._itemsDeferred = null;
+    card._itemCount = 0;
+    card._itemsCollapsed = true;
+    setCardLoading(card, false);
+    // No held box: a collapsed card is one line, and the layout re-places around it.
+    clearLoadingSize(card);
+    if (itemsObserver) itemsObserver.unobserve(card);
+    scheduleLayout();
+    return true;
   }
 
   function setActiveLeaf(id) {
@@ -9611,6 +9801,12 @@ function relayout() {
 
   function applyTransform() {
     treeCanvas.style.transform = 'translate(' + pan.x + 'px, ' + pan.y + 'px) scale(' + zoom + ')';
+    // A zoom that did not come from a camera gesture (`fitToView`, the toolbar's own entries)
+    // leaves the layer at a scale it never rastered: handed back here and now, since nothing
+    // is moving. During a gesture the settle owns this (`noteViewMove`).
+    if (layerZoom != null && panClassTimer == null && Math.abs(layerZoom - zoom) > 1e-6) {
+      dropCanvasLayer();
+    }
   }
 
   /**
@@ -9651,7 +9847,11 @@ function relayout() {
     // expands / docks on `viewId`, while `activeId` (the node currently streaming)
     // is only there for hosts that predate the split.
     treeActiveId = orElse(orElse(tree.viewId, tree.activeId), null);
-    activePathSet = new Set(pathIdsFromTree(treeNodes, treeActiveId));
+    // The path in **base → focused** order: the last `PATH_EXPANDED_TAIL` of it is what
+    // renders expanded, and the rest of it is collapsed (and gives its log back).
+    const orderedPath = pathIdsFromTree(treeNodes, treeActiveId);
+    activePathSet = new Set(orderedPath);
+    pathExpandedSet = pathExpandedTail(orderedPath);
 
     for (const id in treeNodes) {
       if (!nodeEls[id]) createNodeCard(id, treeNodes[id]);
@@ -9693,7 +9893,10 @@ function relayout() {
 
     for (const id in nodeEls) {
       const meta = treeNodes[id] || { title: '', status: 'done', preview: '' };
-      const onPath = activePathSet.has(id) || agentExpanded(id);
+      // Only the **edge** of the path renders expanded (`PATH_EXPANDED_TAIL`); a card
+      // further up the path is a collapsed card like any other off-path one, and a
+      // collapsed card does not keep its log (`releaseCollapsedItems`).
+      const onPath = pathExpandedSet.has(id) || agentExpanded(id);
       // A **sidecar** card — a sub-agent window or a job card — is a monitor unless it
       // *is* the focused node: only that one renders as the ordinary expanded card (it is
       // on the active path, so the branch below would expand it anyway), and every other
@@ -9762,6 +9965,8 @@ function relayout() {
     // the node the composer docks in — not necessarily the node that is streaming.
     treeActiveId = path.ids && path.ids.length ? path.ids[path.ids.length - 1] : null;
     activePathSet = new Set(path.ids || []);
+    // The path arrives base → focused, so the tail is the reading edge (`PATH_EXPANDED_TAIL`).
+    pathExpandedSet = pathExpandedTail(path.ids || []);
     for (const id of path.ids || []) {
       if (!nodeEls[id]) {
         createNodeCard(id, treeNodes[id] || { title: '', status: 'done' });
@@ -9775,6 +9980,15 @@ function relayout() {
       const pnode = pathNodes[id];
       if (!pnode) continue;
       const card = nodeEls[id];
+      // A card this pass is about to **collapse** does not get its log built: the second
+      // loop below pulls it back to a head and one line, and `releaseCollapsedItems` hands
+      // the rows straight back — building them first would put the whole path's cost back
+      // on every repaint. The row stays in `pathNodes`, so checking the node out later puts
+      // it at the edge of the path and renders it then.
+      const meta = treeNodes[id] || {};
+      const keepOpen = pathExpandedSet.has(id) || agentExpanded(id);
+      const monitor = isSidecarKind(meta.kind) && id !== treeActiveId;
+      if (!keepOpen && !monitor) continue;
       // A card whose items did not ride the `path` (`itemCount`-only sidecars, and a
       // regular node for a surface that never got a `path` at all) is filled by its own
       // fetch: `agentItems` / `nodeItems` land in `applyFetchedItems` after
@@ -9816,7 +10030,8 @@ function relayout() {
       // after it (its gates are the node's status and the two sets `state` fills). Same
       // rule as the first pass in `renderTree`.
       cancelAskEdit(nodeEls[id]);
-      const onPath = activePathSet.has(id) || agentExpanded(id);
+      // Same rule as in `renderTree`: only the edge of the path stays expanded.
+      const onPath = pathExpandedSet.has(id) || agentExpanded(id);
       // Same rule as in `renderTree`: a sidecar is a monitor unless it is the focused
       // node, which is the one card that still renders as the ordinary expanded card.
       const monitor = isSidecarKind(meta.kind) && id !== treeActiveId;

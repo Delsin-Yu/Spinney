@@ -3377,6 +3377,119 @@ if (contextLabel !== 'ctx 50%') {
   }
 }
 
+// --- The active path keeps only its edge expanded -----------------------------
+// The path is the reading surface, so every card on it used to be expanded and kept its
+// log; that count has no bound and it is what made a two-hour session's pans cost 147 ms
+// (`perf-41848.log`). `PATH_EXPANDED_TAIL` keeps the last 6 (counted back from the focused
+// node) and a collapsed card hands its log back (`releaseCollapsedItems`), so the tree's
+// weight follows what is readable, not what has been read.
+{
+  const TAIL = 'tail-';
+  const CHAIN = [];
+  for (let i = 0; i < 12; i++) CHAIN.push(TAIL + i);
+  const TAIL_SIZE = 6;
+  const tailNode = (id, parentId, children, extra) => Object.assign(
+    { id, parentId, children, title: id, status: 'done', createdAt: 0, preview: id, usage: null, size: null },
+    extra || {},
+  );
+  const cardOf = (id) => {
+    for (const child of elementById('tree-canvas').children) {
+      if (child.dataset && child.dataset.id === id) return child;
+    }
+    return null;
+  };
+  // Enough items on each card that the release gate (`VIRT_UNLOAD_MIN_ITEMS`) is passed: a
+  // two-line turn costs less than the round trip and is left alone on purpose.
+  const muchItems = () => {
+    const items = [{ kind: 'user', text: 'the ask' }];
+    for (let i = 0; i < 30; i++) {
+      items.push({ kind: 'tool', name: 'read_file', args: '{"path":"f' + i + '"}', id: 'tail-tool-' + i, content: 'x', status: 'done', ms: 1 });
+    }
+    items.push({ kind: 'assistant', text: 'the answer' });
+    return items;
+  };
+  const chainNodes = CHAIN.map((id, i) =>
+    tailNode(id, i === 0 ? null : CHAIN[i - 1], i === CHAIN.length - 1 ? [] : [CHAIN[i + 1]]),
+  );
+  const mountChain = (ids, fresh) => {
+    if (fresh) dispatch({ type: 'reset' });
+    dispatch({ type: 'tree', viewId: ids[ids.length - 1], activeId: ids[ids.length - 1], rootId: CHAIN[0], nodes: chainNodes });
+    dispatch({ type: 'path', ids, nodes: ids.map((id) => ({ id, status: 'done', items: muchItems() })) });
+  };
+  const expandedIn = (ids) =>
+    ids.filter((id) => {
+      const card = cardOf(id);
+      return !!card && card.classList.contains('expanded');
+    });
+  const logOf = (id) => {
+    const card = cardOf(id);
+    const work = card ? findByClass(card, 'node-work') : null;
+    return work ? work.children.length : -1;
+  };
+
+  // (a) A 9-node path: only its last 6 render expanded, and the three above them hold no log.
+  mountChain(CHAIN.slice(0, 9), true);
+  const firstNine = CHAIN.slice(0, 9);
+  const expanded = expandedIn(firstNine);
+  if (expanded.join(',') !== firstNine.slice(firstNine.length - TAIL_SIZE).join(',')) {
+    problems.push(
+      `a 9-node path renders ${JSON.stringify(expanded)} expanded — expected only its last ${TAIL_SIZE}, counted back ` +
+        'from the focused node',
+    );
+  }
+  for (const id of firstNine.slice(0, firstNine.length - TAIL_SIZE)) {
+    if (!cardOf(id)) {
+      problems.push(`path node ${id} has no card at all`);
+      continue;
+    }
+    if (logOf(id) !== 0) {
+      problems.push(
+        `a collapsed path card holds ${logOf(id)} row(s) — a card showing one line must hand its log back, or the tree ` +
+          'grows with every turn ever read',
+      );
+    }
+  }
+
+  // (b) The conversation continues: the path grows, three cards that *were* expanded fall
+  // off the reading edge, and each must give its rendered log back.
+  mountChain(CHAIN);
+  const wasExpanded = firstNine.slice(firstNine.length - TAIL_SIZE, 6);
+  const dropped = CHAIN.slice(3, 6);
+  const expanded2 = expandedIn(CHAIN);
+  if (expanded2.join(',') !== CHAIN.slice(CHAIN.length - TAIL_SIZE).join(',')) {
+    problems.push(
+      `after the path grew, ${JSON.stringify(expanded2)} render expanded — expected ${JSON.stringify(
+        CHAIN.slice(CHAIN.length - TAIL_SIZE),
+      )}`,
+    );
+  }
+  for (const id of dropped) {
+    const card = cardOf(id);
+    if (!card) {
+      problems.push(`path node ${id} lost its card when it fell off the tail`);
+      continue;
+    }
+    if (card.classList.contains('expanded') || card._itemsCollapsed !== true || logOf(id) !== 0) {
+      problems.push(
+        `a card that fell off the reading edge still holds its log (expanded=${card.classList.contains('expanded')}, ` +
+          `_itemsCollapsed=${card._itemsCollapsed}, rows=${logOf(id)})`,
+      );
+    }
+  }
+  if (wasExpanded.length === 0) problems.push('the tail fixture asserted nothing (its tail is empty)');
+
+  // (c) Checking out an earlier node moves the window with the focus: that card is expanded
+  // and its log comes back.
+  mountChain(CHAIN.slice(0, 6), false);
+  if (!expandedIn(CHAIN.slice(0, 6)).join(',') === CHAIN.slice(0, 6).join(',')) {
+    problems.push('a 6-node path does not render all of its cards expanded');
+  }
+  if (logOf(CHAIN[5]) === 0) {
+    problems.push('the focused card of a short path holds no log — the window follows the focus');
+  }
+  notes.push(`the active path keeps only its last ${TAIL_SIZE} cards expanded, and a collapsed card hands its log back`);
+}
+
 // --- A long *tool-less* turn still windows ------------------------------------
 // `renderNodeItems` windows a finished node past 60 items, but only when it has no
 // steps (`paintStepsBody` builds a steps body on demand instead). The mechanism is
@@ -8407,6 +8520,19 @@ if (contextLabel !== 'ctx 50%') {
           );
         }
       }
+      // The composited layer is **kept** across a camera move (see `takeCanvasLayer`): a pan
+      // that only translates must not hand it back, or the next gesture pays to rebuild it —
+      // and that rebuild is the long task a pan carried (265 ms in 101 of 116 pans on a 51k
+      // element tree; still 95–113 ms in 13 of 13 after the tree was made smaller). The other
+      // half of the rule — a move that changed the *scale* hands the layer back at the settle,
+      // because a layer that outlived a zoom keeps its raster — is a timer past this block, so
+      // it is read from `webview-gesture layer=/builds=` in a real log rather than here.
+      if (!document.body.classList.contains('panning')) {
+        problems.push(
+          'a pan handed the composited layer back — it has to outlive a translate-only camera move, or every pan pays ' +
+            'to build it again',
+        );
+      }
       // The wheel is a manual camera move, so the follow light must drop — otherwise a
       // streaming turn's auto-pan drags the view back off what the user just looked at.
       if (followWasOn && follow.classList.contains('active')) {
@@ -9309,6 +9435,32 @@ setTimeout(async () => {
     );
   } else if (typeof paint.since !== 'number' || typeof paint.cards !== 'number') {
     problems.push(`the traced repaint reported ${JSON.stringify(paint)}, expected numeric timings`);
+  }
+
+  // --- a gesture says where its slow frame went --------------------------------
+  // `worstFrame` alone cannot tell "the engine was drawing" from "a task ran between frames",
+  // and that difference is the whole next question when the layer and the handlers have both
+  // been ruled out (measured: 60–95 ms per pan with `handler=1ms`, `mutations=0`, and the same
+  // cost whether the composited layer was built or reused). `render=<ms>@<frame>` comes from a
+  // `setTimeout(0)` queued inside the frame, and `layout=<ms>@<frame>` from a forced layout read
+  // on a camera gesture, so the two numbers say engine-drawing versus outside-the-frame, and
+  // layout versus paint. Pinned as `ms@frame` strings because the shape is what the log reader
+  // splits on.
+  {
+    const gesture = diagnostics.find((report) => report.kind === 'gesture');
+    if (!gesture) {
+      problems.push(`no \`kind: "gesture"\` report — a pan or a wheel left nothing to read`);
+    } else {
+      for (const field of ['render', 'layout']) {
+        const value = gesture[field];
+        if (typeof value !== 'string' || !/^\d+@\d+$/.test(value)) {
+          problems.push(
+            `a gesture report's \`${field}\` reads ${JSON.stringify(value)}, expected "ms@frame" — the split of a slow ` +
+              'frame is what these two fields exist for',
+          );
+        }
+      }
+    }
   }
 
   // --- the stall probes ("the tab stopped painting") --------------------------

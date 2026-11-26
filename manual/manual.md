@@ -105,6 +105,8 @@ The card does not grow with each step. It scrolls inside the work log. Drag the 
 
 A card can be up to 840 pixels high.
 
+Only the last cards of the branch stay open. Spinney keeps the last six turns of the branch open. A turn above them is one line, and that line shows the start of the turn. Click the line to read the turn. The turn then opens, and it becomes the turn that you work on.
+
 A sub-agent card or a background job card is a compact monitor. It is 200 pixels high. It shows the live progress of that sub-agent: the status, the counters and the tail of the work log. It does not show the whole transcript. Spinney opens the sub-agent card that you are reading at its full height, and that card shows everything. The other cards stay compact. Spinney puts three of the cards beside one node into one column, and starts a new column to the right when the column is full. The cards of the sub-agents that those sub-agents spawned stand in their own columns to the right. The conversation below a node is therefore not pushed far down by the sub-agents it spawned. A sub-agent card shows the colour of the family it belongs to. The cards that this sub-agent spawned use the same colour, with more saturation and less lightness. A sub-agent card uses a warm colour. A background job card uses a cold colour.
 
 Press `Ctrl+Alt+D` to write a layout diagnostic to the output channel.

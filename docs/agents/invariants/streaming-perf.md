@@ -248,6 +248,56 @@ text nodes, and a detail that has been handed back is no longer in the card, so 
 a folded step is found only after that group is opened. Keeping the details for a search
 would restore exactly the weight this removes.
 
+**And only the edge of the active path stays expanded.** The path is the reading surface, so
+every card on it used to be expanded, and every expanded card keeps its log. That count has
+no bound, and after the per-card weight was fixed it was the remaining growth: a two-hour
+session measured 10,072 → 17,642 `dom` as its cards went 88 → 116 and its expanded cards
+48 → 70 (`perf-41848.log`, build 0.7.2), with the pans at 147 ms mean and 278 of 295 carrying
+a long task. `PATH_EXPANDED_TAIL` (6, counted back from the focused node) keeps the tail
+expanded and turns everything above it into a **collapsed** card — and a collapsed card gives
+its log back (`releaseCollapsedItems`), so what leaves the reading edge costs a head and one
+line. The checkout flow is what brings a card back: clicking it makes it the view focus, so it
+is the last id of the next `path` and renders then (from the `path` row's items, or from the
+one-shot `loadNodeItems` when the row is a summary).
+
+Three details that make it honest rather than lossy:
+
+- `renderPath` does **not** build the log of a card it is about to collapse. Without that
+  skip, every `path` repaint rendered the whole path and released it again one line later.
+- `releaseCollapsedItems` is not `unloadCardItems`: the loader keeps a placeholder box and
+  re-asks as soon as the card comes within the load margin, which is right for a card far
+  away and wrong for a collapsed one. A collapsed card drops the box (it is small on purpose)
+  and lets the one-shot ask wait for the expansion (`_itemsCollapsed` is the marker that the
+  log is gone rather than never arrived).
+- Find now marks the expanded edge and the current hit's card, not every card of the path — a
+  released log has no text nodes to mark. That is the same trade-off as the folded details.
+
+`tools/check-webview.js` pins all of it with a 12-node chain: a 9-node path renders its last 6
+expanded and leaves nothing in the collapsed cards, a path that grows makes the cards that
+fall off the edge release their logs (`_itemsCollapsed`, zero rows, same card element), and a
+checkout of an earlier node expands it and brings its log back.
+
+**And a row scrolled out of a card's log is skipped by the engine**
+(`.node-work > .msg, .node-work > .steps, .steps-body > .msg { content-visibility: auto;
+contain-intrinsic-size: auto 48px }`). This is the last cost that measurement found and could
+not explain away: with the path tail, the handed-back details and the kept layer all in place,
+one pan still cost a 50–60 ms task — and the paint lab pinned it to the **card on screen**, not
+to the session: a clone of a real 47-card session (`dom=6778`, `fat=…:1480`) cost 54–56 ms per
+pan, and the same clone with all 874 tool result payloads removed cost 56–60 ms, i.e. nothing.
+So the weight is in the flow's own rows — a 231-item turn is 93 text rows, 40 reasoning rows and
+the group headers between them — and a row outside the card's scrollport has no business being
+laid out or painted. `contain-intrinsic-size: auto <h>` is what makes the skip safe: the engine
+remembers the height the row had when it was last relevant, so the scrollbar of a long log does
+not collapse between two renders, and `48px` is only the first estimate for a row nobody has
+laid out yet. The skips are per row inside the card, which is a finer grain than `.node.cv-skip`
+(a whole card) and does not depend on the camera at all.
+
+**It worked, and the numbers are the whole story.** The same clone session, 40 pans each:
+`avgLong 54.0 ms → 1.3 ms`, pans carrying a long task `3 of 3 → 1 of 40` (that one at 51 ms),
+worst frame `66–79 ms → 35 ms` on average, `dom` unchanged at `6778`. No scroll jump was
+visible in the log's own scroller, which is the `auto` in `contain-intrinsic-size` doing its
+job. What is left (a ~30 ms frame on each pan) is the normal price of revealing new content.
+
 **The two rows.** A tool call and a piece of reasoning are *lines in the essay*, not boxes
 stacked on it, and each has one renderer used by both the live path and the history
 repaint. The log carries **three type levels** and nothing louder: the prose and the
@@ -820,18 +870,74 @@ ms=64 moving=0 cards=90`). The answer is the one thing that is built per gesture
 `body.panning` (`will-change: transform`) is added on the first move and removed
 `PAN_SETTLE_MS` after the last one, so each gesture builds a 7 170 × 36 435 device-pixel layer.
 
-**Keeping that layer was tried and reverted the same hour, and the reason matters more than
-the measurement.** With the layer kept across gestures every pan came back `longTasks=0`
-(0 of 40 pans, against 101 of 116 before), so the cost *is* that layer — but the tree stayed
-**blurry at every zoom the layer had not rastered for**, node text included, and the
-**composer stopped taking clicks**, because a composited layer holds its stale raster and its
-own stale bounds. A remove-and-retake one frame apart (the `perfOnNudge` shape) did not make
-the engine raster again at the new scale. The hint's short life is therefore load-bearing:
-**sharp text at rest needs the canvas painted on the main thread at the real scale**, so the
-per-gesture cost stays until the tree behind that layer is smaller. Read the next
-`webview-gesture gesture=pan … longTasks=` on a document of the *same* `dom=` before crediting
-any of this: the reload that followed the experiment restored the session with summarised
-cards, so its `dom=4815` and its `longTasks=0` were never the 51k-element comparison.
+**Keeping that layer was tried, reverted, and is back with the bug fixed.** Keeping the layer
+across gestures removes the cost outright — with it kept every pan came back `longTasks=0`
+(0 of 40 pans, against 101 of 116 before) — but the first attempt left the tree **blurry at
+every zoom the layer had not rastered for** and the **composer taking no clicks**. The cause
+was bookkeeping, not the idea: `takeCanvasLayer` overwrote the recorded scale with the *new*
+zoom on every camera move while the layer still held the old raster, so the settle saw
+"nothing to fix" and the stale raster stayed for the life of the document (`docs/agents/
+invariants/streaming-perf.md`'s own log carries the shape: soft text at every zoom, edges of
+a card that used to wake it). The rule now is one sentence: **the layer stays until a move
+changes the scale, and then it is handed back.** `takeCanvasLayer` writes the scale once and
+never refreshes it, a pan therefore keeps the layer (the next gesture does not build it), and
+a zoom ends with `dropCanvasLayer` at the settle, so the tree is painted on the main thread at
+the new scale. `applyTransform` runs the same judgement for a zoom that never went through a
+gesture (`fitToView`, the toolbar's entries). A remove-and-retake one frame apart does **not**
+make this engine raster again, which is why a zoom drops the layer instead of retaking it.
+
+The readouts that settle it on a real log: `webview-gesture … layer=up|none builds=N` (one
+build for a run of pans), and `fat=` on each **pan** line, which names the three cards holding
+the most elements at that moment — the surface sample used to be the only place that number
+existed, and a session whose sampler never ran (a window reloaded and used for 30 s,
+`perf-13296.log`) had no `dom=` anywhere except the gesture lines.
+
+**The layer was exonerated by its own readout, and that is why the next field is `render=`.**
+Two windows on the fixed build (`perf-15908.log`, `perf-29136.log`) kept the layer across
+gestures exactly as designed — 18 of 26 pans had `builds` unchanged — and their pans cost the
+same as the ones that built it:
+
+| pans | avg worst frame | avg long task |
+|---|---|---|
+| built the layer (8) | 83.5 ms | 108.2 ms |
+| reused the layer (18) | 86.6 ms | 123.5 ms |
+
+So the per-gesture block on those sessions (55–126 ms, `handler=1ms`, `mutations=0`, no
+`phase=layout` over 40 ms in either file) is **not** the layer build, and the earlier
+attribution of the 265 ms → 100 ms drop to it was wrong: that drop was the path tail cutting
+`dom` from 65,366 to 14,169. What is left is the engine drawing a frame, so the gesture's frame loop now measures that
+directly: a `setTimeout(0)` queued **inside** the rAF callback runs after that frame's rendering
+steps, and `render=<ms>@<frame>` on the line is that difference kept at its worst. It costs one
+timer per frame while a gesture runs and nothing at rest, and it is the one reading that survives
+LoAF being dead on this engine (`boot … loaf=on`, zero entries in four hours). `render=` small
+next to a large `worstFrame` means the block is a task **outside** the frame; `render≈worstFrame`
+means the engine was laying out or painting it.
+
+**The first run of `render=` says the frame is the whole story.** AkisFarm, 24 pans on
+`dom=6,778` (`perf-20072.log`):
+
+| worstFrame | render | longTask |
+|---|---|---|
+| 70 | 76@8 | 70 |
+| 72 | 82@4 | 70 |
+| 70 | 83@8 | 65 |
+| 71 | 95@8 | 68 |
+| 63 | 69@8 | 60 |
+| 55 | 59@5 | 53 |
+
+The three numbers describe one event, and the slow frame is mostly frame 4–8, i.e. the first
+frames where the camera actually moved. NotationUse in the same round showed both shapes: one pan
+with `render=5@1 worstFrame=143 long=105` (a task **outside** the frame, right after boot) and one
+with `render=102@5 worstFrame=95` (pure rendering). So `render=` is doing its job, and the
+remaining question is the last split it cannot make: style/layout or paint.
+
+`layout=<ms>@<frame>` is that split: on a camera gesture the frame loop reads
+`treeCanvas.offsetHeight`, which flushes whatever the camera write invalidated, and the read's
+duration is the style+layout work of that frame (`layout≈render` means layout; `layout` near zero
+with a large `render` means paint). **Only a camera gesture pays for it** (`probeLayout`), because
+a typing burst would force one layout per keystroke frame and that is the latency a probe may
+never add. `tools/check-webview.js` pins both fields as `ms@frame` strings, since the shape is what
+a log reader splits on.
 
 **And the split that would have named the 265 ms first was empty.** All 140 `webview-surface`
 samples of that file read `loafN=0` / `loafMs=0`, no `webview-longframe` line was written, and

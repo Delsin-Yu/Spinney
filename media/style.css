@@ -858,6 +858,24 @@ body.vscode-high-contrast-light {
   display: none;
 }
 
+/* A row scrolled out of a card's log is skipped by the engine.
+   The log is the card's one scroller, and a long turn's flow can hold a thousand elements
+   (`fat=clone000000005:1480` in the paint lab, from a 231-item turn: 93 text rows, 40
+   reasoning rows, and the group headers between them). `content-visibility: auto` makes a row
+   that is outside the scrollport cost nothing to lay out or paint until the reader scrolls to
+   it, and `contain-intrinsic-size: auto <h>` is what keeps that honest: without a remembered
+   size the engine falls back to zero and the scrollbar of a long log collapses between two
+   renders. The engine remembers the height the row had when it was last relevant, and the
+   `48px` is only the first estimate for a row nobody has laid out yet.
+   The group headers (`.steps`) are included on purpose: they are the other half of a folded
+   card's flow, and their count travels with them. */
+.node-work > .msg,
+.node-work > .steps,
+.steps-body > .msg {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 48px;
+}
+
 .steps-body {
   display: flex;
   flex-direction: column;
@@ -2571,21 +2589,19 @@ body.vscode-high-contrast-light {
   -webkit-user-select: none;
 }
 
-/* Its own composited layer, **only while the camera moves**. A permanent one is what made
-   the wheel smooth before, and it is also what left cards looking soft: the compositor keeps
-   the tiles it rastered at whatever scale they had, and at a zoom it did not raster for it
-   scales that old raster instead of painting it again (a blurry transcript that a single
-   invalidated card snaps back into focus). So the hint is put on for the gesture and taken
-   off when the view settles: the pan is a compositor transform, and the layer is destroyed
-   and repainted at the real scale the moment the reader stops.
+/* Its own composited layer, taken on the first camera move and **kept across gestures**. A
+   pan that only translates must not hand it back: building it is a long task of its own
+   (265 ms in 101 of 116 pans on a 51k-element tree, and still 95–113 ms in 13 of 13 after
+   the tree was made smaller), and it is paid once per gesture if the layer is not kept.
+   What the layer must not do is outlive a **zoom**: the compositor keeps the tiles it
+   rastered at whatever scale they had and scales that old raster instead of painting again
+   (a blurry transcript, plus stale bounds that stop the composer taking clicks), so a move
+   that changed the scale hands the hint back at the settle and the next gesture builds one
+   at the new scale. `takeCanvasLayer` / `dropCanvasLayer` in `media/main.js` own both
+   halves, and `webview-gesture layer=/builds=` reports which one happened.
    Measured before the hint existed at all: a free-spinning wheel (alt + wheel, 639 events
    in 22 s) cost 26 long tasks and 4.4 s of blocked main thread with every JS-side deferral
-   in place, no DOM mutation and no slow layout pass in the log.
-   Keeping the layer across gestures was tried on 2026-11-23 and reverted the same hour: it
-   did remove the ~265 ms long task every pan carried on a `dom=50967` session, but the tree
-   stayed blurry at every zoom the layer had not rastered for and the composer stopped
-   taking clicks, because a composited layer holds its stale raster and its own stale
-   bounds. `media/main.js` (`noteViewMove`) carries the rest of that measurement. */
+   in place, no DOM mutation and no slow layout pass in the log. */
 body.panning #tree-canvas {
   will-change: transform;
 }
