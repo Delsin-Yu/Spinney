@@ -235,16 +235,25 @@ back up to P and compressing again — a new card, not a second window from this
 
 ## 5. Deleting
 
-- **R cannot be deleted on its own.** `branchDeletionBlocked` refuses it with a sentence that
-  points at the compression card, and the webview never draws its 🗑 in the first place. A
-  window whose handoff source is gone would be a branch nobody can explain.
-- **C's 🗑 is normal**, and its branch *is* the chain: `branchIds(C)` contains every window it
-  opened and everything below them. The delete confirmation says so in its own line
+- **Every card keeps its 🗑, R included.** Deleting R removes that window and everything
+  below it, which is the ordinary branch rule; the compression card above it is untouched.
+  Nothing is left unreadable: C keeps its `handoffNote`, hosts the composer, and the next
+  send below it opens a fresh window. That is the whole reading of "discard this window and
+  continue": the chain is not thrown away, the window is.
+- **C's 🗑 is normal too**, and its branch *is* the chain: `branchIds(C)` contains every window
+  it opened and everything below them. The delete confirmation says so in its own line
   (`Compression: this branch is a compression node, the window it produced, and everything
   below that window.`), so the click is not read as "one turn goes away".
+- **A window number is never handed out twice while an older window still wears it.** R
+  records the number it was titled with (`TreeNode.windowNumber`), and
+  `producedWindowNumber` returns one past the highest surviving number of the card's resume
+  children — not one past their count, which after deleting window 2 with window 3 still
+  standing would open a second `Context window 2`. A chain whose windows were stored before
+  that field existed has no numbers and falls back to the count; with no window left, a card
+  starts again at `{windowsOnPath+2}`, because nothing wears the number any more.
 - The two roles are validated **by value** at load (`TreeNode.role`, `TreeNode.compressedFrom`,
-  `Epoch.kind`); an unknown role is dropped and a state stored before compression existed
-  loads as an ordinary tree. No version bump.
+  `TreeNode.windowNumber`, `Epoch.kind`); an unknown role is dropped and a state stored before
+  compression existed loads as an ordinary tree. No version bump.
 
 ## 6. The outcomes, all normal
 
@@ -291,19 +300,20 @@ then:
 
 The window numbers are the branch's own: a session's first window is 1, P is `n`, C is titled
 `Compression of window {n}`, and the windows a card opens are `Context window {n+1}`,
-`{n+2}`, … in the order they are sent (`windowsOnPath` skips the card, `producedWindowNumber`
-counts the resume children it already has).
+`{n+2}`, … in the order they are sent (`windowsOnPath` skips the card, and
+`producedWindowNumber` returns one past the highest number a surviving resume child carries,
+so deleting an earlier window never reuses its number: §5).
 
 ## 8. Files
 
 | Piece | File |
 | --- | --- |
-| `TreeNode.role` / `TreeNode.compressedFrom` / `TreeNode.handoffNote` / `TreeNode.handoffSummary`, `Epoch.kind`, `isCompressNode`, `hasHandoff`, `resumeChildOf` | `src/chat/tree.ts` |
+| `TreeNode.role` / `TreeNode.compressedFrom` / `TreeNode.windowNumber` / `TreeNode.handoffNote` / `TreeNode.handoffSummary`, `Epoch.kind`, `isCompressNode`, `hasHandoff`, `resumeChildOf` | `src/chat/tree.ts` |
 | `COMPRESS_SYSTEM_PROMPT_TEMPLATE`, `compressSystemPrompt` | `src/agent/prompt.ts` |
 | the selection and its bound, `firstUserRequest`, `editedFilesFromItems`, `buildCompressInstruction`, `COMPRESS_INSTRUCTION`, `buildContextRolloverMessage`, `missingCompactionSections`, `classifyCompactionAnswer`, `compactionDiagLine` | `src/agent/compaction.ts` |
 | `compressTools` / `compressToolSchemas`, `freezeEpoch` (compress template + kind), `setupState` (like-for-like), `beginTurn({ epochFrom, role, compressedFrom })`, `canCompress`, `windowStartBlocker`, `startPointerHandoff` / `createHandoffCard` (Simple, no turn), `compressHandoff` / `finishHandoff` (Agentic, the card only), `handoffReady`, `prepareHandoff`, `postNoticeTo`, `windowsOnPath` / `producedWindowNumber`, the send-from-a-card branch of `onUserMessage` and `handoffSetup`, `continueFrom` (▶ refused once the handoff exists), `TurnRun.settled` | `src/chat/runtime.ts` |
-| `newContextEntry` (both entries, the compression-card refusal), `confirmCompression`, `sendFromHandoff` / `confirmHandoffSetup` (the setup question at send time), the resume-node delete refusal, the compress delete line | `src/chat/ChatViewProvider.ts` |
-| `syncCtxBadge` (`CMP`), `syncHandoffCard` (`handoff-ready`: the green border and badge), `syncContinueButton` (the card's Stop, no ▶ once ready), the composer rule (`!handoffReady`), no 🗑 on a resume card, `Compress` / `Compress and send` and their tooltips | `media/main.js`, `media/style.css` |
+| `newContextEntry` (both entries, the compression-card refusal), `confirmCompression`, `sendFromHandoff` / `confirmHandoffSetup` (the setup question at send time), the resume delete line, the compress delete line | `src/chat/ChatViewProvider.ts` |
+| `syncCtxBadge` (`CMP`), `syncHandoffCard` (`handoff-ready`: the green border and badge), `syncContinueButton` (the card's Stop, no ▶ once ready), the composer rule (`!handoffReady`), a 🗑 on every card including a resume window, `Compress` / `Compress and send` and their tooltips | `media/main.js`, `media/style.css` |
 | the checks | `npm run check:compaction`, `npm run check:webview`, `node tools/rollover-acceptance.js` |
 
 ## 9. i18n
@@ -316,8 +326,9 @@ there is no handoff. …`, `The compression is missing {0} required section(s): 
 was stored anyway.`, `This compression has not written its handoff yet. Continue it on its card,
 then send.`, `This compression already wrote its handoff; send a message below it to continue in
 the new window.`, `This card is already a compression; send a message below it instead.`,
-`Could not open the new context window here — try again.`, `This window is the result of a
-compression — delete the compression node above it instead, …`, `Compression: this branch is a
+`Could not open the new context window here — try again.`, `Window: this is a window a
+compression card opened. That card and its handoff stay above it, so the next send below the
+card opens a new window.`, `Compression: this branch is a
 compression node, the window it produced, and everything below that window.`, `This node
 compresses the window above it; the window below it starts from the handoff it writes`, `Stop
 this compression turn`.

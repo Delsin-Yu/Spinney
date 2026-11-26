@@ -53,7 +53,8 @@
   promise the card awaits; `compressTools`, the read-only registry the compression turn runs
   on). A send below a ready card opens the window (`onUserMessage`'s compression-card branch,
   with `epochFrom` P and the handoff as the lead message); the compress/`resume` roles draw the
-  dotted edge and block a resume window's own deletion — see `invariants/compress-node.md`.
+  dotted edge, and a resume window records its own number (`windowNumber`, so a number is never
+  reused after a deletion) — see `invariants/compress-node.md`.
 - `src/chat/SubAgentPool.ts` — `SubAgentPool`: the per-session concurrency limit for
   level-1 sub-agents (`spinney.maxConcurrentSubagents`), a FIFO queue that runs the
   rest as slots free. `setMaxConcurrent` is the live settings path (raising it wakes

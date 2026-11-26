@@ -294,7 +294,8 @@ export interface TreeNode {
    * `'resume'` — a resume node R: a window that continues from a card C. It inherits
    * **P's** envelope (the window being compressed), not C's, and its first message is C's
    * handoff. Several windows may hang below one card (one per send, each a sibling resume
-   * node); a resume node is deleted with its compression card, never on its own.
+   * node), and each one is deletable on its own: the card keeps its handoff and opens
+   * another window on the next send.
    *
    * Validated by value at load: an unknown role is dropped, and an old state — which has
    * no roles at all — reads as an ordinary turn node. No version bump.
@@ -306,6 +307,17 @@ export interface TreeNode {
    * names the pair. A value that names a deleted node is simply a stale label.
    */
   compressedFrom?: string;
+  /**
+   * `role === 'resume'` only: the window number this node was titled with
+   * (`Context window {n}`, §7 of `docs/agents/invariants/compress-node.md`).
+   *
+   * Stored because a window is now deletable on its own, and counting the resume siblings
+   * present would then hand a fresh window a number an older sibling still wears: delete
+   * window 2, send again, and the count is 1. `producedWindowNumber` reads the highest
+   * number any surviving sibling carries and adds one, so numbers only ever go up. A window
+   * stored before this field existed has none and the count is the fallback.
+   */
+  windowNumber?: number;
   /**
    * Image provenance for this node's own `messages`, addressed by position. Persisted
    * beside the messages, never inside a content part (see {@link ImageSource}).
@@ -1314,6 +1326,13 @@ function normalizeTreeSession(raw: AgentSession & { rootId?: string | null }): A
       // (no roles at all) reads as an ordinary turn node.
       role: node.role === 'compress' || node.role === 'resume' ? node.role : undefined,
       compressedFrom: typeof node.compressedFrom === 'string' && node.compressedFrom ? node.compressedFrom : undefined,
+      // The window number a resume window was titled with — a positive integer or nothing,
+      // never repaired. A window stored before it existed loads without one, and
+      // `producedWindowNumber` falls back to counting its siblings.
+      windowNumber:
+        typeof node.windowNumber === 'number' && Number.isFinite(node.windowNumber) && node.windowNumber >= 1
+          ? Math.floor(node.windowNumber)
+          : undefined,
       imageSources: normalizeImageSources(node.imageSources),
       // The card/level this turn ran with: healed exactly like the other optional
       // strings on a node, so a state stored before them loads unchanged (no version

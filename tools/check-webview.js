@@ -3852,7 +3852,7 @@ if (contextLabel !== 'ctx 50%') {
   }
 }
 
-// --- the compression chain: CMP badge, no 🗑 on the window it produced, its own Stop ---
+// --- the compression chain: CMP badge, a 🗑 on the window it produced too, its own Stop ---
 // `docs/agents/invariants/compress-node.md` §1/§2/§4/§5. The marks no ordinary card has:
 //
 //  - the card that compresses a window wears `CMP` (not `CTX`) and starts a window of its
@@ -3865,8 +3865,9 @@ if (contextLabel !== 'ctx 50%') {
 //  - a card that **does** carry its handoff is an ordinary card to continue from: green, the
 //    composer shown, no ▶ (a send below it opens the window), and no Compress entry, because
 //    the card *is* the handoff;
-//  - the window a card opened (a **resume** node) is an ordinary `CTX` card **without** a 🗑:
-//    deleting it alone would leave a compression card holding a handoff nobody can read.
+//  - the window a card opened (a **resume** node) is an ordinary `CTX` card **with** a 🗑: the
+//    card above it keeps its handoff and opens another window on the next send, so deleting
+//    this one alone leaves nothing unreadable (`compress-node.md` §5).
 {
   const ROOT = 'cmp-root';
   const P = 'cmp-p';
@@ -3874,7 +3875,7 @@ if (contextLabel !== 'ctx 50%') {
   const CINT = 'cmp-cint';   // compress, interrupted, no handoff → ▶ Continue, no composer
   const CRDY = 'cmp-crdy';   // compress, done, handoff ready → green + composer
   const CPROD = 'cmp-cprod'; // compress, ready, already opened a window → no ▶
-  const RPROD = 'cmp-rprod'; // the window it produced → CTX, no 🗑, no ▶
+  const RPROD = 'cmp-rprod'; // the window it produced → CTX, its own 🗑, no ▶
   const node = (id, parentId, children, status, extra) =>
     Object.assign(
       {
@@ -3976,8 +3977,8 @@ if (contextLabel !== 'ctx 50%') {
       );
     }
   }
-  if (delOf(RPROD)) {
-    problems.push('the window a compression produced carries its own delete button (it is removed with the compression node)');
+  if (!delOf(RPROD)) {
+    problems.push('the window a compression produced lost its own delete button (only that window is removed; the card stays)');
   }
   // A compression node's answer is the handoff, tens of thousands of characters, so its log is
   // marked and CSS caps that one answer in a scroller of its own (§6). The mark is on the log,
@@ -4070,7 +4071,7 @@ if (contextLabel !== 'ctx 50%') {
   dispatch(Object.assign({}, tree, { viewId: P }));
 
   notes.push(
-    'compression: Context compression badge, no 🗑 on the produced window, its own Stop, the composer only once the handoff exists (green border), no Compress on a card',
+    'compression: Context compression badge, a 🗑 on every card (the produced window included), its own Stop, the composer only once the handoff exists (green border), no Compress on a card',
   );
 }
 

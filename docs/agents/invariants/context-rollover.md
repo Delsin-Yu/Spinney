@@ -378,8 +378,9 @@ user can keep side by side and compare, and the card itself is unchanged by them
 What is one-per-card is **▶**: once the card carries its handoff, ▶ is refused
 (`This compression already wrote its handoff; send a message below it to continue in the new
 window.`) and the webview draws none. ▶ is the recovery path of a card with **no** handoff —
-after a Stop, a failure or an empty answer. The windows are not deletable on their own either:
-delete the compression card and the whole chain goes (§8, `compress-node.md` §5).
+after a Stop, a failure or an empty answer. A window **is** deletable on its own: deleting it
+drops that window and everything below it while the card keeps its handoff and opens another
+on the next send (`compress-node.md` §5); deleting the card takes the whole chain.
 
 
 ## 6. The harness text
@@ -661,7 +662,7 @@ block), the `CTX` / `CMP` badges (compact dock tokens), and the `[config]` / `[p
   window-starting card and not on its descendants, that a compression card wears `CMP`
   instead, shows its own ⏹ Stop while its turn runs and has **no** input box then, that it
   turns **ready** (the green `.handoff-ready` card) and hosts the composer once it carries its
-  handoff, and that a resume window carries no 🗑 of its own.
+  handoff, and that a resume window carries a 🗑 like any other card.
 - `npm run check:compaction` — pure node, against the compiled `src/agent/compaction.ts`: the
   source is one window (harness notes are not user requests), the first user message is
   verbatim while every user message is clipped to 500 chars with the count, only the last 8

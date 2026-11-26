@@ -425,8 +425,9 @@ the window it later produces is a `resume` node whose system message is **P's** 
 C's), whose first message is the card's handoff and whose second is the composer's text. A
 Stop on C, or an empty answer, writes no handoff (so a send is refused and no window is
 opened), a missing section stores the handoff anyway with a notice on the card,
-`continueFrom(C)` is refused once the handoff exists, and `branchDeletionBlocked` refuses the
-resume window while allowing the compression card. `node tools/rollover-acceptance.js` after
+`continueFrom(C)` is refused once the handoff exists, and `branchDeletionBlocked` allows both
+the compression card and the window it produced while the card's window numbers only go up.
+`node tools/rollover-acceptance.js` after
 `npm run compile` (its checkout defaults to its own `out/`); it reads a few private fields, so
 a refactor may break the script while the product stays fine.
 

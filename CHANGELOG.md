@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **The window a compression produced can be deleted on its own.** It keeps its 🗑, like every
+  other card: deleting it removes that window and everything below it, while the compression
+  card above stays where it is, with the handoff it wrote, so the next send below that card
+  opens a new window. Until now the button was not drawn and the host refused the deletion, on
+  the reading that a window whose handoff source was gone would be a branch nobody could
+  explain; the card keeping its handoff is the answer to that, and the confirmation says so.
+- **A window number is never handed out twice while an older window still wears it.** A window
+  records the number it was titled with (`TreeNode.windowNumber`), and the next send below a
+  card is numbered one past the highest surviving window instead of one past their count:
+  delete window 2 with window 3 still standing and the next window is 4, not a second
+  `Context window 2`. With no window left, a card starts again at its own first number.
+
 ## [0.7.2] - 2026-11-23
 
 ### Added

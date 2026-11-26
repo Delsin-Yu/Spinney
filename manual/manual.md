@@ -622,7 +622,7 @@ You can stop a compression. If you stop it, or it writes nothing, the card has n
 
 Once the card carries its handoff, the Continue button goes away. To compress the window again, start again from the window above.
 
-The window that a compression produced has no delete button. Delete the compression card instead. That removes the compression turn, every window that the card opened, and everything below those windows.
+The window that a compression produced has its own delete button. Delete that window when you do not want it. Spinney removes the window and everything below it. The compression card stays above it, with its handoff. The next send below that card opens a new window. To remove the compression turn, delete the compression card. That removes the card, every window that the card opened, and everything below those windows. Spinney does not use the number of a window again while a window that has that number remains.
 
 The compression card is a normal card in the tree. Click it to read what it did. It shows its own tool lines. The answer of a compression is long. On that card the answer scrolls inside its own box, so the card keeps showing the steps above it.
 

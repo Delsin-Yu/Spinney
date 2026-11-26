@@ -1715,8 +1715,8 @@
    * one lookup per part is all a card ever needs, whatever the size of its log.
    *
    * A **missing** part is not cached: a card can legitimately lack one (the composer card
-   * has no ask and no log, a `resume` card has no delete button, badges are created on
-   * demand), and a remembered `null` would go stale the moment the element appeared. The
+   * has no ask and no log, badges are created on demand), and a remembered `null` would go
+   * stale the moment the element appeared. The
    * lookup falls back to the card's own selector, so a card built without
    * `cacheCardParts` costs exactly what it cost before.
    */
@@ -7500,20 +7500,17 @@ function addBackgroundNotice(item) {
     // action is not one stray click away. The host asks for a modal confirmation
     // before it removes anything (history + transcript dumps).
     //
-    // A **resume** window has none: its branch is the compression chain's, and the host
-    // refuses to delete it on its own (`docs/agents/invariants/compress-node.md` §5). The
-    // compression node above it keeps its 🗑, and deleting it takes this window with it.
-    let delEl = null;
-    if (!meta || meta.role !== 'resume') {
-      const del = el('button', 'node-del', '🗑');
-      del.title = tr('Delete this branch — this turn and everything below it');
-      del.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        vscode.postMessage({ type: 'deleteBranch', id });
-      });
-      head.appendChild(del);
-      delEl = del;
-    }
+    // Every card has one, a **resume** window included: deleting it removes that window and
+    // everything below it, while the compression card above keeps its handoff and opens a
+    // fresh window on the next send (`docs/agents/invariants/compress-node.md` §5). The host
+    // says so in the confirmation.
+    const delEl = el('button', 'node-del', '🗑');
+    delEl.title = tr('Delete this branch — this turn and everything below it');
+    delEl.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      vscode.postMessage({ type: 'deleteBranch', id });
+    });
+    head.appendChild(delEl);
     card.appendChild(head);
     // A window-starting node carries its context marker from the moment its card
     // exists (it is created once, here, and never rebuilt), and so does a sub-agent

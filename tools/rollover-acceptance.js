@@ -18,7 +18,8 @@
  *    the handoff it wrote and stays there;
  *  - **the card's own edges**: a Stop or an empty answer writes no handoff (so a send is
  *    refused), a missing section still stores one, a card that carries a handoff refuses ▶,
- *    and a resume window cannot be deleted on its own.
+ *    and both the card and a window it opened are deletable (a window number is never
+ *    handed out twice while an older window still wears it).
  *
  * To reach that without a window it stubs the `vscode` module (a `Module._load` hook) and
  * drives one runtime per case with an offline, scripted client, so nothing is sent to a
@@ -480,24 +481,33 @@ const HANDFF = C.COMPRESS_SECTIONS.map((heading) => `## ${heading}\n- a fact`).j
     ok('  ... no node was created', Object.keys(s.nodes).length === before);
     ok('  ... and the refusal is a sentence', messages.some((m) => m.type === 'notice' && /already wrote its handoff/.test(String(m.text))));
 
-    console.log('-- deletion rules: R is refused, C is allowed --');
+    console.log('-- deletion rules: C and R are both allowed, and a window number is never reused --');
     {
       // An idle fixture: `branchDeletionBlocked` refuses any running agent first, so the
       // role rule has to be asked of a session where nothing streams.
       const idle = makeSession();
       const ic = mkNode('c1', 'p0', [], { role: 'compress', compressedFrom: 'p0', contextBaseId: 'c1', handoffNote: 'note' });
       T.attachNode(idle, ic);
-      const ir = mkNode('r1', 'c1', [], { role: 'resume', contextBaseId: 'r1' });
+      const ir = mkNode('r1', 'c1', [], { role: 'resume', contextBaseId: 'r1', windowNumber: 2 });
       T.attachNode(idle, ir);
+      const ir2 = mkNode('r2', 'c1', [], { role: 'resume', contextBaseId: 'r2', windowNumber: 3 });
+      T.attachNode(idle, ir2);
       const { rt: irt } = makeRuntime(idle);
       const calls = (nodeId) =>
         P.ChatViewProvider.prototype.branchDeletionBlocked.call({}, idle, irt, nodeId);
-      const resumeBlocked = calls(ir.id);
-      ok('deleting the resume window is refused', typeof resumeBlocked === 'string' && resumeBlocked.length > 0, resumeBlocked);
-      ok('  ... and the sentence points at the compression card', /compression node above it/.test(String(resumeBlocked)));
-      ok('deleting the compression card is allowed', calls(ic.id) === '', calls(ic.id));
-      ok('  … and its branch contains the window it produced', T.branchIds(idle, ic.id).includes(ir.id));
-      ok('  … while another window of the same card goes with it too', T.branchIds(idle, ic.id).length === 2);
+      ok('deleting a resume window is allowed', calls(ir.id) === '', calls(ir.id));
+      ok('  ... as is the compression card above it', calls(ic.id) === '', calls(ic.id));
+      ok(
+        '  ... and the card\'s branch holds every window it produced',
+        T.branchIds(idle, ic.id).includes(ir.id) && T.branchIds(idle, ic.id).includes(ir2.id),
+      );
+      ok('  ... the card numbers its windows upward', irt.producedWindowNumber(ic) === 4, String(irt.producedWindowNumber(ic)));
+      // A window is deletable on its own now, so the number must come from what the surviving
+      // windows carry: a count would say 2 again while window 3 is still standing.
+      T.detachBranch(idle, ir.id);
+      ok('  ... deleting window 2 does not hand its number out again', irt.producedWindowNumber(ic) === 4, String(irt.producedWindowNumber(ic)));
+      T.detachBranch(idle, ir2.id);
+      ok('  ... and with no window left the card starts again at 2', irt.producedWindowNumber(ic) === 2, String(irt.producedWindowNumber(ic)));
     }
   }
 

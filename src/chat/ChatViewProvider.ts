@@ -4675,8 +4675,18 @@ export class ChatViewProvider implements ControlHost, RuntimeHost {
             'Compression: this branch is a compression node, the window it produced, and everything below that window.',
           )
         : '';
+    // A **resume** window can be deleted on its own, and what stays behind is what has to be
+    // said: the compression card above it, its handoff, and therefore the next send below that
+    // card opening a fresh window. The click must not read as "the chain is gone".
+    const resumeNote =
+      node.role === 'resume'
+        ? vscode.l10n.t(
+            'Window: this is a window a compression card opened. That card and its handoff stay above it, so the next send below the card opens a new window.',
+          )
+        : '';
     const detail = [
       compressNote,
+      resumeNote,
       agents > 0
         ? vscode.l10n.t(
             'History: {0} turn(s) and {1} sub-agent card(s) are removed from this conversation.',
@@ -4744,15 +4754,9 @@ export class ChatViewProvider implements ControlHost, RuntimeHost {
         'Cannot delete a branch while a turn inside it is running. Wait for it to finish (or stop it) first.',
       );
     }
-    // A **resume** window is the result of a compression, and deleting it on its own would
-    // leave the compression node holding a handoff nobody can read. It is removed with its
-    // compression node — one branch, one deletion, one confirmation that says so
-    // (`docs/agents/invariants/compress-node.md` §5).
-    if (session.nodes[nodeId]?.role === 'resume') {
-      return vscode.l10n.t(
-        'This window is the result of a compression — delete the compression node above it instead, which removes this window with it.',
-      );
-    }
+    // A **resume** window is deletable on its own: the compression card above it keeps its
+    // handoff and opens another window on the next send, so nothing is left unreadable
+    // (`docs/agents/invariants/compress-node.md` §5). Only the live-work rules above apply.
     if (ids.some((id) => rt.hasRunningSubAgent(id))) {
       return vscode.l10n.t('Cannot delete a branch that contains a running sub-agent. Kill it first.');
     }

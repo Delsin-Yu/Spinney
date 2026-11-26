@@ -3854,6 +3854,11 @@ export class SessionRuntime {
       }
       return { ok: false, code: 'refused' };
     }
+    // The window records the number it was titled with. Storing it is what keeps the numbering
+    // monotonic after a window is deleted from under a card (`producedWindowNumber`).
+    if (handoffCard) {
+      run.node.windowNumber = windowNo;
+    }
     // The handoff goes first, as the window's own harness block: it describes the window being
     // left, and the user's message below it is this turn's request. `handoff` / `handoffSummary`
     // on the new node are copied from the card only when the card holds a real compression
@@ -4197,10 +4202,27 @@ export class SessionRuntime {
     }).length;
   }
 
-  /** The window number a send below `card` opens: `Context window {n}`, one per send. */
+  /**
+   * The window number a send below `card` opens: `Context window {n}`, one per send.
+   *
+   * The number only ever goes up among the windows that still exist. A window is deletable on
+   * its own now (the card keeps its handoff and opens another on the next send), so counting
+   * the resume siblings present would hand a fresh window a number an older sibling still
+   * wears: delete window 2 while window 3 stands, send again, and a count says 2. Every
+   * produced window records its own number (`TreeNode.windowNumber`), so the next one is one
+   * past the highest surviving number. A chain whose windows were stored before that field
+   * existed has no numbers at all, and there the count is the same answer it always was.
+   */
   private producedWindowNumber(card: TreeNode): number {
-    const produced = card.children.filter((id) => this.session.nodes[id]?.role === 'resume').length;
-    return this.windowsOnPath(card) + 2 + produced;
+    const floor = this.windowsOnPath(card) + 2;
+    const siblings = card.children
+      .map((id) => this.session.nodes[id])
+      .filter((n): n is TreeNode => !!n && n.role === 'resume');
+    const numbered = siblings
+      .map((n) => n.windowNumber)
+      .filter((n): n is number => typeof n === 'number' && n >= 1);
+    const highest = numbered.length > 0 ? Math.max(...numbered) : floor - 1 + siblings.length;
+    return Math.max(floor, highest + 1);
   }
 
   /**
