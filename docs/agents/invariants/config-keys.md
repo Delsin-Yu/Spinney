@@ -96,7 +96,24 @@ used to have a hard-wired 20 s ceiling each, so one call could spend 40 s. A cal
 runs out answers `Error: <tool> timed out after N s (spinney.searchTimeoutSeconds) while
 searching <root>. …` with **no hits and no count**, so a partial page can never read as
 "this is all there is" — which is also what gives the tool description's "prefer many
-small cheap searches" something to enforce).
+small cheap searches" something to enforce),
+`notifyOnDone` (`off` / `window` / `os` / `both`, default **`both`** — what a user who is
+not looking at a finished turn is told. `window` is the status bar item and the `● ` dot on
+that session's tab: every VS Code version has them, and they cover the case the OS cannot
+(a focused window on another tab). `os` is the **borrowed task**: VS Code raises
+`task.notifyWindowOnTaskCompletion` (setting: milliseconds, default **60000**, `0` = always,
+`-1` = never) at the end of a **task** — taskbar flash, icon badge, native toast — not at
+the end of an extension's send, so `src/chat/notify.ts` keeps one watch task per session
+alive from the first live run to the last and closes its pseudo-terminal there.
+`presentationOptions` is `reveal: Never` + `close: true`, both measured: the panel never
+opens, and no terminal survives the turn. The task must **own a terminal**, because
+`abstractTaskService._handleLongRunningTaskCompletion` looks the terminal up before it
+notifies, and it returns early when the window still has the focus. It is absent below
+VS Code **1.105** (no handler at all), and `tasks.executeTask` is what the extension uses —
+no `TaskProvider` is registered, because the workbench classifies an API-started task as
+`TaskRunSource.User`. Read live (`mode()`), per **window**, and never on a timer: a notice
+clears when its tab comes on screen, on its own click, or when that session's next turn
+starts — a `Stop` is never announced).
 `SubAgentPool` clamps `maxConcurrentSubagents`
 to **≥ 1** (a non-positive limit would otherwise deadlock every sub-agent).
 `httpApi.enabled` (default `false` — the local control plane) and `httpApi.port`

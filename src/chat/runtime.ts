@@ -717,6 +717,17 @@ export interface RuntimeHost {
    * tab's news. The provider coalesces it, exactly like the per-session snapshot.
    */
   backgroundsChanged(): void;
+  /**
+   * A turn is now live in this session (the first of possibly several parallel runs).
+   * The window gets the chance to say so from somewhere the user can see it after they
+   * have walked away — see `TurnNotifier`.
+   */
+  turnStarted(sessionId: string): void;
+  /**
+   * The **last** live run of this session is over. `status` is how it ended, because a
+   * Stop is not news and an error is.
+   */
+  turnFinished(sessionId: string, status: TurnStatus): void;
   transcriptRoot(): string;
   transcriptDir(sessionId: string): string;
   dumpSessionTranscript(node: TreeNode, session: AgentSession, status: TurnStatus): void;
@@ -3372,6 +3383,12 @@ export class SessionRuntime {
       ...settlePair(),
     };
     this.runs.set(node.id, run);
+    if (this.runs.size === 1) {
+      // The first live run of this session: from here on the user may leave and be told
+      // when it is over (`TurnNotifier`). Started with the first run and not with each
+      // one, because the signals it drives are per session, not per node.
+      this.host.turnStarted(session.id);
+    }
     this.postTree('turn-start');
     // The checkout has already moved (`attachNode`), so the composer's setup identity —
     // and the drift entry that decides whether `#new-context-btn` shows — must describe
@@ -3457,6 +3474,9 @@ export class SessionRuntime {
       ...settlePair(),
     };
     this.runs.set(node.id, run);
+    if (this.runs.size === 1) {
+      this.host.turnStarted(this.session.id);
+    }
     return run;
   }
 
@@ -3520,6 +3540,12 @@ export class SessionRuntime {
     // The run is closed: whatever was awaiting it (a compression card, which stores the
     // handoff it just wrote) may look at `node.status` now.
     run.resolveSettled();
+    if (this.runs.size === 0) {
+      // No live run is left in this session, so the turn is over for the user too: this is
+      // where a window they walked away from is told (`TurnNotifier`). A turn that ends
+      // beside a still-running branch of the same session waits for that one.
+      this.host.turnFinished(session.id, status);
+    }
   }
 
   // ---- User input / stop / image picker ----

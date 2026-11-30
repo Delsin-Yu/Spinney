@@ -199,6 +199,13 @@
         }
       ]
     },
+    "taskDefinitions": [
+      {
+        "type": "spinney-turn",
+        "properties": {},
+        "required": []
+      }
+    ],
     "configuration": [
       {
         "title": "%spinney.config.model.title%",
@@ -390,6 +397,24 @@
             "type": "boolean",
             "default": true,
             "description": "%spinney.streamAnimation.description%",
+            "scope": "window"
+          },
+          "spinney.notifyOnDone": {
+            "type": "string",
+            "enum": [
+              "off",
+              "window",
+              "os",
+              "both"
+            ],
+            "enumDescriptions": [
+              "%spinney.notifyOnDone.enum.off%",
+              "%spinney.notifyOnDone.enum.window%",
+              "%spinney.notifyOnDone.enum.os%",
+              "%spinney.notifyOnDone.enum.both%"
+            ],
+            "default": "both",
+            "markdownDescription": "%spinney.notifyOnDone.description%",
             "scope": "window"
           }
         }

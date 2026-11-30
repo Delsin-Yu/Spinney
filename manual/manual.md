@@ -659,6 +659,7 @@ All keys start with `spinney.`. Open the Settings UI, or edit `settings.json`.
 | `spinney.maxInlineToolOutput` | `32768` | The size limit of a tool result, in bytes. A larger result goes to a file. The answer shows a preview of not more than 2048 characters. `0` turns the limit off. |
 | `spinney.searchTimeoutSeconds` | `10` | The time limit of one search, in seconds. It applies to `search_files` and `search_transcripts`. The minimum is 1 second and the maximum is 600 seconds. The limit covers the whole call. A search that reaches the limit returns an error and no results. Then make the search smaller: use a narrower path, a tighter pattern, a glob, or less context. |
 | `spinney.streamAnimation` | `true` | Animate the text and the rows of a live turn. New words fade in one after the other. New rows fade in. A wave and a moving highlight move along the verb of a step and along the tag of a thinking row while they are in progress. Turn it off to draw all the text and every row at once. This setting is the only switch. The reduced-motion setting of the operating system does not turn the animation off. |
+| `spinney.notifyOnDone` | `both` | Tell you when a turn finishes while you are not on its tab. `window` shows a status bar item and a dot on the tab. `os` adds the notification of the operating system. `both` shows all of them. `off` gives no notice. See section 20. |
 | `spinney.maxConcurrentSubagents` | `15` | How many level-1 sub-agents can run at once. Extra tasks wait. |
 | `spinney.maxLevel2Subagents` | `2` | How many children one sub-agent can start. |
 | `spinney.autoSessionTitles` | `true` | Name a session once from its conversation, after the first turn. |
@@ -857,3 +858,26 @@ The provider charges for each search request. One `web_search` call makes one re
 Three answers need you, not a retry: a rejected token, an account without balance, and a provider that does not serve the search address. Spinney reports each one in one sentence, and it stops using that API for a few hours.
 
 A card on `builtin` changes nothing: the tools work without a key, and no query goes to a search API. On `deepseek`, `web_fetch` can send the address of a page to that API. It does that only when the local reader finds no text in the page, and it never sends a private address.
+
+## 20. Completion notices
+
+A turn can run longer than you want to watch it. Spinney tells you when the answer is ready.
+
+The setting `spinney.notifyOnDone` selects the notices. The default value is `both`.
+
+| Notice | What you see | When it shows |
+|---|---|---|
+| Status bar item | A bell, the title of the session, and a warning colour. | The turn ended and you were not on the tab of that session. |
+| Tab dot | `● ` in front of the tab title. | The same. |
+| Notification of the operating system | A flash of the taskbar, a badge on the icon, and a toast. | The turn ended, the window was not focused, and the turn ran 60 seconds or longer. |
+
+Click the status bar item to open the session.
+
+A notice goes away in three cases: the tab of that session comes on screen, you click the status bar item, or the next turn starts in that session. A notice does not expire. A turn that ended while you were away is still news when you come back.
+
+The notification of the operating system comes from VS Code, not from Spinney. It obeys two rules:
+
+- It needs VS Code 1.105 or later.
+- VS Code shows it only for a task that ran 60 seconds or longer. The setting `task.notifyWindowOnTaskCompletion` holds that time in milliseconds. Set it to `0` to show the notification for a task of any length.
+
+A Stop is not announced. You are at the window when you stop a turn.

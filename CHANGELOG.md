@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A turn that ends while you are not looking at it says so.** Three signals, because they
+  are one sentence on three transports: a warning-coloured **status bar item** naming the
+  session (a click opens it), a **`● ` dot** on that session's tab, and the operating
+  system's own **notification** — a flash of the taskbar, an app-icon badge and a native
+  toast. The last one is raised by VS Code, not by Spinney: `task.notifyWindowOnTaskCompletion`
+  (1.105+) fires at the end of a **task** that owns a terminal, so a running turn borrows one —
+  a pseudo-terminal that prints nothing, closed when the session's last run ends, with
+  `reveal: Never` and `close: true` so neither the panel nor a terminal survives the turn. It
+  therefore keeps VS Code's own rules: 60 seconds of runtime or more (that setting's default,
+  in milliseconds) and a window that is not focused. `spinney.notifyOnDone` selects the three
+  (`off` / `window` / `os` / `both`, default `both`). A notice clears when the tab comes on
+  screen, on its own click, or when that session's next turn starts, and a Stop is never
+  announced. See manual section 20.
 - **A card shows a dock of the files that it wrote.** A card that wrote a file carries a **file
   dock** above its token line: one folded line, `Edited 4 files` plus the number of lines the
   card added and removed (green `+`, red `-`, a count of zero left out). A click unfolds it

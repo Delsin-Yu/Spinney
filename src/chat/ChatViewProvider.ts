@@ -81,6 +81,7 @@ import {
 } from './runtime';
 import { SessionTreeItem } from './SessionsProvider';
 import { ModelTreeController, apiKeySecretName, searchKeySecretName } from './modelTree';
+import { TurnNotifier } from './notify';
 import { resolvePromptSnippets } from './promptSnippets';
 import { highlightEntries, warmUpCodeHighlight } from './codeHighlight';
 // The `@` picker's host half (§8): the index, its directory listing and the `Browse…` dialog.
@@ -487,6 +488,12 @@ export class ChatViewProvider implements ControlHost, RuntimeHost {
   /** The chat is rendered in editor tabs: one `ChatPanel` per session. */
   private readonly panels: PanelManager;
   /**
+   * The window's completion notice (see `notify.ts`): the status bar item, the tab dot and
+   * the borrowed task behind the OS toast. One per **window**, because every one of the
+   * three is per window — a second window tells its own user about its own turns.
+   */
+  private readonly notifier: TurnNotifier;
+  /**
    * The one background hub of this window. Registries live per (session, node)
    * inside it, so a job belongs to the node whose turn spawned it; the hub's
    * hooks route an update/finish back to the runtime that owns the session.
@@ -875,6 +882,26 @@ export class ChatViewProvider implements ControlHost, RuntimeHost {
       // A delivery that failed is the other half of "the tab is not painting": the document
       // is not there at all (see `onPostFailed`).
       onPostFailed: (sessionId, type) => this.onPostFailed(sessionId, type),
+    });
+    // The window's completion notice: the status bar item, the tab dot, and the borrowed
+    // task that makes VS Code raise the OS toast and flash the taskbar (see `notify.ts`).
+    // It comes up **before** `loadSessions`, because a restored tab asks `panelTitle` for
+    // its dot as it is adopted.
+    this.notifier = new TurnNotifier({
+      sessionTitle: (sessionId) =>
+        this.sessions.find((s) => s.id === sessionId)?.title ?? vscode.l10n.t('Session'),
+      focusSession: (sessionId) => this.openSession(sessionId),
+      retitleSession: (sessionId) => this.panels.setTitle(sessionId, this.panelTitle(sessionId)),
+      isLookingAt: (sessionId) => {
+        // In front **and** on that tab: a focused window showing another tab hides the
+        // answer as completely as a window behind another program does. The pair is the
+        // one `onPanelViewState` already records for the stall report.
+        if (!vscode.window.state.focused) {
+          return false;
+        }
+        return this.viewStates.get(sessionId)?.visible === true;
+      },
+      log: (line) => this.output.appendLine(line),
     });
     this.loadSessions();
     // A reload that carried a message for this instance is delivered once the window
@@ -3647,11 +3674,19 @@ export class ChatViewProvider implements ControlHost, RuntimeHost {
 
   private panelTitle(sessionId: string): string {
     const session = this.sessions.find((s) => s.id === sessionId);
-    return vscode.l10n.t('Agent Chat Tree — {0}', session ? session.title : vscode.l10n.t('Session'));
+    const title = vscode.l10n.t('Agent Chat Tree — {0}', session ? session.title : vscode.l10n.t('Session'));
+    // A finished turn nobody has looked at yet keeps a dot on its tab: the status bar says
+    // *that* something finished, this says *where* (see `TurnNotifier`). The same marker
+    // shape the model-cards page carries for an unsaved draft (`'* ' + title`).
+    return this.notifier.isWaiting(sessionId) ? '● ' + title : title;
   }
 
   /** A tab became the focused one: `activeSessionId` is exactly that. */
   private onPanelFocus(sessionId: string): void {
+    // Looking at the answer is what acknowledges it: the dot and the status bar item go
+    // away here, whatever route brought the tab to the front (a click, the palette, the
+    // status bar item itself).
+    this.notifier.acknowledge(sessionId);
     this.setActiveSession(sessionId);
   }
 
@@ -3715,6 +3750,9 @@ export class ChatViewProvider implements ControlHost, RuntimeHost {
     harnessLog(`[panel] session=${sessionId} visible=${state.visible} active=${state.active}`);
     const now = Date.now();
     if (state.visible) {
+      // On screen is on screen, even in a split group that does not hold the focus: the
+      // answer has been seen, so the completion notice is over (see `TurnNotifier`).
+      this.notifier.acknowledge(sessionId);
       const since = this.tabHiddenSince.get(sessionId);
       this.tabHiddenSince.delete(sessionId);
       // Coming back to a tab is the one moment the host nudges without being asked: the surface
@@ -5822,6 +5860,16 @@ export class ChatViewProvider implements ControlHost, RuntimeHost {
     this.scheduleBackgroundsGlobal();
   }
 
+  /** RuntimeHost: a turn is now live here (see `TurnNotifier`). */
+  turnStarted(sessionId: string): void {
+    this.notifier.started(sessionId);
+  }
+
+  /** RuntimeHost: the last live run of that session is over, ended as `status`. */
+  turnFinished(sessionId: string, status: TurnStatus): void {
+    this.notifier.finished(sessionId, status);
+  }
+
   /**
    * The dock's **kill** (`killBackground {sessionId, id}`): the id is session-local, so
    * the session travels with it and a job can be killed from any tab — including one
@@ -6936,6 +6984,9 @@ export class ChatViewProvider implements ControlHost, RuntimeHost {
     this.lastLadderAt.clear();
     this.windowStateSub?.dispose();
     this.windowStateSub = null;
+    // The completion notice goes before the runtimes: its watch task is closed here, and a
+    // task left running would notify about a turn whose window no longer exists.
+    this.notifier.dispose();
     for (const rt of this.runtimes.values()) {
       rt.dispose();
     }

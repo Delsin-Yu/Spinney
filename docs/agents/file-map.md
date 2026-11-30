@@ -75,6 +75,18 @@
   `onRegistered` / `onUpdated` / `onFinish` hooks, and the
   removal lifecycles (`removeNode` / `removeSession` / `killAll`); exposes the
   `BackgroundAccess` the tools register through. Pure module, no `vscode`.
+- `src/chat/notify.ts` — `TurnNotifier`: the window's "your turn finished" signals, all
+  three in one place because they say the same sentence. The **status bar item** (warning
+  colour, session title, click opens it) and the **`● ` tab dot** are drawn here; the
+  **OS notification** (taskbar flash, icon badge, native toast) is not an extension API at
+  all — VS Code raises `task.notifyWindowOnTaskCompletion` at the end of a *task*, so a
+  turn borrows one: `WatchTerminal` is a pseudo-terminal that prints nothing, exists only
+  so the task owns a terminal (`close: true` + `reveal: Never`, so neither the panel nor a
+  leftover terminal survives the turn), and is closed when the session's last live run
+  ends. Version-gated on **1.105** (older releases have no such handler and simply get the
+  other two), one notice per session, cleared when the tab comes on screen — never on a
+  timer. The setting is `spinney.notifyOnDone`; the runtime drives it through
+  `RuntimeHost.turnStarted` / `turnFinished`.
 - `src/chat/ModelPanel.ts` — the **Model Card Tree** page's webview wrapper (view
   type `spinney.modelTree`): its HTML shell (the vendored layout engine +
   `media/modeltree.js` + `media/modeltree.css`, all carrying the CSP nonce, the l10n
