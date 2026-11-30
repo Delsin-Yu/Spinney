@@ -858,23 +858,18 @@ body.vscode-high-contrast-light {
   display: none;
 }
 
-/* A row scrolled out of a card's log is skipped by the engine.
-   The log is the card's one scroller, and a long turn's flow can hold a thousand elements
-   (`fat=clone000000005:1480` in the paint lab, from a 231-item turn: 93 text rows, 40
-   reasoning rows, and the group headers between them). `content-visibility: auto` makes a row
-   that is outside the scrollport cost nothing to lay out or paint until the reader scrolls to
-   it, and `contain-intrinsic-size: auto <h>` is what keeps that honest: without a remembered
-   size the engine falls back to zero and the scrollbar of a long log collapses between two
-   renders. The engine remembers the height the row had when it was last relevant, and the
-   `48px` is only the first estimate for a row nobody has laid out yet.
-   The group headers (`.steps`) are included on purpose: they are the other half of a folded
-   card's flow, and their count travels with them. */
-.node-work > .msg,
-.node-work > .steps,
-.steps-body > .msg {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 48px;
-}
+/* There is deliberately **no** `content-visibility` inside a card.
+   A row used to be skipped by the engine the moment it left the log's scrollport
+   (`content-visibility: auto` plus `contain-intrinsic-size: auto 48px`), and the two never
+   agreed with the row's real height: estimated at 48px, remembered at whatever it last
+   measured, corrected again when it came back. Inside a card that cost the one thing the
+   reader notices — text re-flowing under the pointer while they scroll a turn they are
+   already reading, and two cards disagreeing about how tall the same content is. The flow is
+   a reading surface first. Skipping stays **between** cards (`.node.cv-skip`, a card a
+   thousand pixels away) and in the unload path (a far card gives its items back through
+   `virtUnloadObserver`), where nothing in view moves. What bounds a long turn here is the
+   fold: a group's body is built by the click that opens it, and a folded group's details go
+   back to the garbage collector (`stripStepsBody`). */
 
 .steps-body {
   display: flex;
@@ -882,6 +877,21 @@ body.vscode-high-contrast-light {
   align-items: stretch;
   gap: 2px;
   min-width: 0;
+}
+
+/* An opened group the reader is reading **scrolls in its own capped box** (`.steps-capped`,
+   set by `setStepsFold` for every group that is not the live run's). A run of twenty-five
+   steps grew the log by six hundred pixels and pushed the turn's answer off the card: the
+   reader had to choose between the steps and the response they were written to explain. The
+   cap is 320px, the same kind of number the open reasoning row (240px) and the document /
+   search viewers (280px) already use — and it is the *group* that scrolls, not the card:
+   `.node-work` still scrolls the turn, and this box scrolls one run inside it. The live run
+   is never capped: its rows arrive into the body and the log's follow light is what keeps
+   them on screen. */
+.steps.steps-capped .steps-body {
+  max-height: 320px;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
 }
 
 /* A **step line** takes its inset here: 15px puts a row's own text on the header's label (a
@@ -1950,6 +1960,150 @@ body.vscode-high-contrast-light {
   display: none;
 }
 
+/* The card's **file dock**: one folded line naming the files this card's own tool calls
+   wrote, pinned between the log and the token bar. It is docked for the very reason that bar
+   is — a list that scrolls away with the log it indexes is not an index of it — and it takes
+   the same divider and inset, because the two docks are the card's fixed lines and the log is
+   the only thing between them that moves. A collapsed card is its head and its preview, so
+   the dock goes with the log. */
+.node-files {
+  /* Not a scroller and not a growing box: the log is where the turn scrolls, so the dock is
+     sized by its own line (and, when opened, by at most six rows) and gives the rest back. */
+  flex: 0 0 auto;
+  border-top: 1px dashed var(--border);
+  /* The bar's 10px inset, a touch tighter above and below: this is a line, not a block. */
+  padding: 3px 10px 5px;
+  /* The size every count a card says about itself is set in (`.usage-line`). */
+  font-size: 10px;
+}
+
+.node:not(.expanded) .node-files {
+  display: none;
+}
+
+/* A card that is still waiting for its content is **only** the wait (see
+   `.node.expanded.items-loading`): a dock over a log nothing has arrived for would be a
+   claim about a turn that is not on screen yet. */
+.node.expanded.items-loading .node-files {
+  display: none;
+}
+
+/* The dock's line is docked, so the strip the log reserves for its follow light (20px of
+   margin plus this wrapper's padding) is the only thing between the turn's last line and
+   this line. With a dock present that strip reads as a hole — the light itself sits in the
+   scrollbar gutter, not in the strip — so it tightens to what the dot needs. A card without
+   a dock keeps the roomy one, where nothing follows the strip but the token bar. */
+.node.has-files .node-work {
+  margin-bottom: 4px;
+}
+
+.node.has-files .node-work-wrap {
+  padding-bottom: 2px;
+}
+
+/* The dock's one line: a chevron, the summary (`Edited 4 files`) and the turn's own `+N -M`
+   chip, exactly the chip a tool row wears (`syncDiff`). It is a fold control and the whole
+   line is the target, so the click that opens the files is never a pixel hunt. */
+.files-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  color: var(--text-dim);
+}
+
+.files-head:hover {
+  color: var(--text);
+}
+
+/* The same chevron the steps header uses, same size and same rotation. */
+.files-head .chev {
+  flex: 0 0 auto;
+  display: inline-block;
+  font-size: 9px;
+  line-height: 1;
+  transition: transform 0.12s ease;
+}
+
+.files-head .chev.open {
+  transform: rotate(90deg);
+}
+
+.files-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* One file: its own `+N -M` chip and its path on one line, and — once the reader opens it —
+   the change under that line. The row is its own block so the detail sits under the line it
+   belongs to. */
+.file-row {
+  padding: 1px 0;
+}
+
+.file-main {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+}
+
+/* The change target: an empty box when the call changed no line, never a second label. */
+.file-chip {
+  flex: 0 0 auto;
+  font-family: "Consolas", "Courier New", monospace;
+}
+
+/* The path owns the rest of the line and is fitted against **this** box, which the flex
+   layout sizes on its own (`flex: 1 1 0`): a box that followed its text would make every fit
+   measure the answer it wrote last time. `min-width: 0` is what lets it be narrower than its
+   own text at all, and the clipping is the backstop for the frame before the first fit. */
+.file-path {
+  flex: 1 1 0;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.file-path.jump:hover {
+  text-decoration: underline;
+}
+
+/* A file's change, shown inside the dock: it scrolls in its own box instead of growing the
+   card, because the dock is pinned — a change that pushed it down would take the log's
+   window with it. 260px is the cap the document and session viewers already use, and the
+   gutter is reserved so a change that turns scrollable does not re-lay out its own rows. */
+.file-detail {
+  max-height: 260px;
+  overflow: auto;
+  scrollbar-gutter: stable;
+}
+
+/* One call's change: the viewer the log would have shown for that call, with no head of its
+   own — the row above already names the file and its counts, and the viewer repeats the path.
+   Two change blocks of one file are separated by the gap below and nothing else. */
+.file-change + .file-change {
+  margin-top: 6px;
+}
+
+/* The one line a change can say about itself is that it is not there yet: `Loading…` while
+   `loadFileChanges` is out, or that the host had nothing for this path. It is never a title. */
+.file-change-head {
+  color: var(--text-dim);
+  font-family: "Consolas", "Courier New", monospace;
+}
+
+/* `+3 more`: the rows are all there, one click away, so it is a `.jump` line like a path. */
+.files-more {
+  color: var(--text-dim);
+  padding-top: 2px;
+}
+
+.files-more:hover {
+  color: var(--text);
+}
+
 /* The card's prompt-cache rate, as the last segment of its usage bar: the bar's bracket
    keeps the one request's counts, and this segment repeats the card's own combined rate in
    the same `--cache-color` the checked-out card's outline is painted from, so the number and
@@ -2856,10 +3010,12 @@ body.panning #tree-canvas {
   display: none;
 }
 
-/* The card's **one scroller**, holding the whole turn in order: the thinking rows,
+/* The card's scroller, holding the whole turn in order: the thinking rows,
    the tool rows, the notices, the `HARNESS` blocks, the text the turn went through and
    the final answer as its last block. The card's own cap bounds it, so a scaled card
-   simply reveals more of the same column. */
+   simply reveals more of the same column. Two boxes scroll **inside** it and neither moves
+   the turn: an opened steps group's capped body (`.steps.steps-capped`, above) and the open
+   form of a thinking row (240px). */
 .node-work {
   display: flex;
   flex-direction: column;

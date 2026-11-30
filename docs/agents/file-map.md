@@ -45,6 +45,15 @@
   to one line, caps it at 60 characters and stores it on the `DisplayItem` **and** on the
   `toolStart` message, so the card's step row shows the model's label even though the
   display copy of `args` is clipped to 8 KiB — and it survives every repaint.
+  A tool item's **written** file is read the same way, from the **unclipped** arguments at
+  creation (`fileAccessOf`), and every node row carries the card's dock rows
+  (`cardFilesFromItems` → `files`) with a `cardFiles` patch mid-turn; `onFileChanges` answers
+  the webview's `loadFileChanges` with the node's own items for one path, clipped by the one
+  clipper — see `invariants/card-file-access.md`. A writer also reports **both sides** of what
+  it wrote (`ToolRunContext.onFileWritten` from `src/agent/types.ts`), which the runtime holds
+  per node until the call's `toolEnd` claims it (`noteFileWrite` / `takeFileWrite`, cut to
+  `WRITE_TEXT_CAP` a side) and stores as `DisplayItem.write`: that pair is what lets a
+  `write_file` row render a whole-file diff instead of its new text.
   A full context window is continued rather than compressed by `startPointerHandoff()` (the
   union kill + settle + flush + re-dump, the compression card that carries the pointer text, the
   `handoffReady` flag it ships) — see `invariants/context-rollover.md`. The **compression
@@ -115,6 +124,14 @@
   so a repaint can rebuild the row instead of re-deriving it. Pure data layer, no VS Code UI.
   A `kind:'bg'` card also carries the dock's removal (`TreeNode.bgDockDismissed`, see
   `invariants/background-terminals.md`).
+- `src/chat/cardFiles.ts` — the card **file dock**'s pure half: the writer table
+  (`write_file` / `replace_in_file` / `append_file`; a read is not a row, and `list_dir` /
+  `search_files` name a directory or a pattern, not a file), `fileAccessOf` (the one reader of
+  a call's **unclipped** arguments for
+  `DisplayItem.file`, so the path survives the 8 KiB clip on `args` and every repaint, the
+  same rule `title` follows) and `cardFilesFromItems` (one node's items → the dock's rows,
+  shipped as `files` on the node row and folded into the dock's `Edited N files` line).
+  No `vscode` — see `invariants/card-file-access.md`.
 - `src/chat/fileWriteQueue.ts` — the coalescing, off-the-host-thread file writer shared by
   the transcript dumps and the session store: a synchronous answer with an async write,
   a later body for one path replacing the pending one, an optional `atomic` swap
@@ -486,7 +503,9 @@
   background job cards + `.bgnotify` notification blocks, and the window-global
   terminal dock).
   **A turn card is one essay.** `.node-ask` pins the user's prompt and `.node-work` is the
-  card's **only scroller**, holding every row of the turn in order. The ask's message bubble
+  card's scroller, holding every row of the turn in order (the one box that scrolls inside it
+  is an opened steps group's capped body, `.steps-capped`, so a long run cannot push the
+  answer off the card). The ask's message bubble
   (`div.msg.user.prompt`) carries the small `.node-ask-edit` pencil of any turn card with a
   prompt (`syncAskEdit` / `beginAskEdit`): it floats over the bubble's own top-right corner
   and appears on that bubble's hover, so the ask reserves **no** right gutter and the message
@@ -507,6 +526,8 @@
   folded when the response under it is complete — the next tool call's first `toolCallDelta`,
   or the turn's end — and a header click is a plain toggle, not a hold: a group stays open
   only while a thinking row inside it is one the reader is reading, `groupHoldsReader`);
+  nothing folds on scroll: a reading position is not a fold event (there is no
+  `settleStepsRead` any more);
   thinking rows ride the open
   group, or the log when none is open. A group's header stays on the log's left edge, and
   the only rows inset under it are the **step lines** (`.steps-body > .msg.tool`): a
@@ -517,7 +538,17 @@
   answer is simply the flow's last text block, with no frame of its own (`.msg.assistant`
   carries no background or border). A cold card paints the flow and each group's header and
   leaves every body lazy until that group's own header is clicked (`paintStepsBody`, per
-  group), which is also why the old scroll window now applies only to a tool-less long turn.
+  group), and a card renders every row it holds — there is no window over a flow any more
+  (a window's estimate, its remembered height and the real row never agreed, so the card
+  re-flowed while it was scrolled; the fold is what bounds a long turn).
+  The card's **file dock** is its own folded line below the log, between `.node-work-wrap`
+  and `.node-usage`: `Edited 4 files` plus the turn's own `+N -M` chip, unfolded by a click
+  into one row per file the card's own tool calls **wrote** (a read is not a row). Hidden
+  when the card wrote no file and on a collapsed card (the rule `.node-usage` follows). A
+  click on a row's chip posts `loadFileChanges` and paints the host's answer with the same
+  `paintToolDetail` / `buildToolViewer` a tool row uses, a click on the path posts `openFile`,
+  and the webview derives nothing: the rows arrive as `files` on the node row (and as a
+  `cardFiles` patch mid-turn) — see `invariants/card-file-access.md`.
   The two rows are *thinking* (`.msg.thinking-row` — open while its turn runs, one
   ellipsised line after, no label; the open form is normal prose at 13 px `--text`, capped at
   240 px with its own scrollbar; the turn's token line is **not** its tail any more, it is the

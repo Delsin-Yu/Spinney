@@ -288,6 +288,38 @@ const TURN_MESSAGES = [
   // webview ticks the first locally and freezes at the second).
   { type: 'toolStart', nodeId: NODE_ID, index: 0, id: 'smoke-tool', name: 'read_file', args: '{"path":"a"}', startedAt: Date.now() - 250 },
   { type: 'toolEnd', nodeId: NODE_ID, id: 'smoke-tool', content: 'ok', ms: 420 },
+  // The card's **file dock**, re-sent mid-turn (`applyCardFiles` in `media/main.js`): the files
+  // this card's own calls have read or written so far, which a `tree` / `path` row carries as
+  // `files` too. Replayed here for the "no handler throws" half only — the dock's own block (its
+  // place in the card, its rows and marks, the `loadFileChanges` a click posts and the change
+  // that answer paints) is at the bottom of this file.
+  {
+    type: 'cardFiles',
+    nodeId: NODE_ID,
+    files: [{ path: 'smoke/a.ts', ops: ['write'], calls: ['smoke-tool'], add: 1, del: 0 }],
+  },
+  // …and the other half of that pair, the answer to the click (`applyFileChanges`): one path's
+  // calls, each in the shape a tool row renders (`args` / `content` / `diff`, clipped by the
+  // host's one clipper). No row of the replay is open, so this only fills the card's cache — a
+  // webview that threw inside this handler would leave no trace at all, which is why every type
+  // is replayed.
+  {
+    type: 'fileChanges',
+    nodeId: NODE_ID,
+    path: 'smoke/a.ts',
+    calls: [
+      {
+        id: 'smoke-tool',
+        name: 'write_file',
+        args: '{"path":"smoke/a.ts"}',
+        content: 'Wrote smoke/a.ts (1 lines, LF).',
+        diff: { add: 1, del: 0 },
+        error: null,
+        startedAt: 0,
+        ms: 420,
+      },
+    ],
+  },
   { type: 'delta', nodeId: NODE_ID, text: 'smoke answer' },
   // The drop counter's fixture, next to the routed streaming messages it belongs
   // with: this `delta` names a node id no `tree` ever declared, so there is no card
@@ -3192,9 +3224,9 @@ if (contextLabel !== 'ctx 50%') {
 // 15 transcripts at once (~5.35 M chars, 2692 DOM nodes, handlers stuck at 900 ms),
 // so the requests are queued behind `ITEMS_CONCURRENCY` (one budget for every on-demand
 // items request, see the per-node fetch block above) and an answer releases the next slot.
-// And a *finished* card with a long transcript renders a window
-// instead of every item — the tail is what a finished card opens on, so the newest
-// items must be the rendered ones.
+// And a *finished* card with a long run of steps builds none of its rows until the
+// header is clicked: the fold is what bounds a card, not a window over its items (see
+// the tool-less fixture below, which pins the absence of the window).
 {
   const ROOT = 'burst-root';
   const SUBS = ['burst-a', 'burst-b', 'burst-c', 'burst-d'];
@@ -3324,20 +3356,14 @@ if (contextLabel !== 'ctx 50%') {
       }
       return n;
     };
-    /** The log's last *real* item (a `below` spacer would not be content). */
-    const lastItemOf = () => {
-      const kids = longItems.children;
-      for (let i = kids.length - 1; i >= 0; i--) {
-        if ((kids[i].className || '').indexOf('node-items-spacer') < 0) return kids[i];
-      }
-      return null;
-    };
-    const last = lastItemOf();
+    // The log's last block is the answer: there is no spacer standing in for rows any more,
+    // so "last child" and "last item" are the same thing again.
+    const kids = longItems.children;
+    const last = kids.length ? kids[kids.length - 1] : null;
     if (!last || (last.dataset || {}).kind !== 'assistant') {
       problems.push(
-        `the windowed fixture's final answer is not the last block of .node-work (it reads ` +
-          `${JSON.stringify(((last && last.dataset) || {}).kind)}) — the answer is the essay's last markdown block, ` +
-          'inside the same window as everything else',
+        `the long fixture's final answer is not the last block of .node-work (it reads ` +
+          `${JSON.stringify(((last && last.dataset) || {}).kind)}) — the answer is the essay's last markdown block`,
       );
     }
     // The zone machinery is gone, and its containers with it: a card that still rendered
@@ -3367,12 +3393,14 @@ if (contextLabel !== 'ctx 50%') {
       );
     }
 
-    // --- (k) a folded log has no window to extend -------------------------------
-    // The steps fold took the job the scroll window existed for: a long turn now keeps
-    // its items behind a collapsed header and builds the body on the click that opens
-    // it, so a card with steps has no scroll window and no spacer.
+    // --- (k) no window, no spacer: the fold is what bounds a card ---------------
+    // A card renders every row it holds (see the tool-less fixture below): nothing in the
+    // log is a placeholder for something the card is not showing.
+    if (findByClass(longItems, 'node-items-spacer')) {
+      problems.push('a card still stands a spacer in for its rows — a card renders every row it holds');
+    }
     if (longItems._virtScroll) {
-      problems.push('a card with steps still installed the scroll window — the fold is what bounds it now');
+      problems.push('a card still installed the scroll window — the fold is what bounds it now');
     }
   }
 }
@@ -3490,13 +3518,14 @@ if (contextLabel !== 'ctx 50%') {
   notes.push(`the active path keeps only its last ${TAIL_SIZE} cards expanded, and a collapsed card hands its log back`);
 }
 
-// --- A long *tool-less* turn still windows ------------------------------------
-// `renderNodeItems` windows a finished node past 60 items, but only when it has no
-// steps (`paintStepsBody` builds a steps body on demand instead). The mechanism is
-// unchanged, so one fixture keeps it honest.
+// --- A long *tool-less* turn renders every row: no window, no spacer ----------
+// This fixture is the one that used to pin the item window (`paintItemsWindow`): a
+// finished node past 60 items rendered only a slice of them and stood spacers in for the
+// rest. The window is gone on purpose — a spacer's height was estimated, then remembered,
+// then corrected, so the card re-flowed its own text while the reader scrolled it. What
+// this pins now is the opposite: 61 rows, 61 real rows.
 {
   const W = 'window-only';
-  const WNODE = 'window-only-n';
   const items = [];
   for (let i = 0; i < 61; i++) items.push({ kind: 'assistant', text: 'line ' + i });
   const windowNode = (id, parentId, children) =>
@@ -3515,18 +3544,19 @@ if (contextLabel !== 'ctx 50%') {
   const card = elementById('tree-canvas').children.find((c) => c.dataset && c.dataset.id === W) || null;
   const work = card ? findByClass(card, 'node-work') : null;
   if (!work) {
-    problems.push(`the tool-less long fixture produced no card (${WNODE} is gone)`);
+    problems.push('the tool-less long fixture produced no card');
   } else {
-    if (!findByClass(card, 'node-items-spacer')) {
-      problems.push('a long tool-less turn does not window its items');
-    }
     const spacers = Array.prototype.slice
       .call(work.children)
       .filter((child) => (child.className || '').indexOf('node-items-spacer') >= 0);
-    const above = spacers.find((child) => (child.className || '').indexOf('above') >= 0);
-    const aboveCount = above && above.dataset ? Number(above.dataset.items) : null;
-    if (aboveCount !== 61 - 24) {
-      problems.push(`a windowed tool-less turn reports ${aboveCount} item(s) above the window, expected ${61 - 24}`);
+    if (spacers.length) {
+      problems.push(
+        `a long tool-less turn still stands ${spacers.length} spacer(s) in for its rows — a card renders every row it holds`,
+      );
+    }
+    const rows = work.children.filter((child) => (child.dataset || {}).kind === 'assistant').length;
+    if (rows !== 61) {
+      problems.push(`a 61-item tool-less turn rendered ${rows} answer row(s), expected 61 (no window over a card's flow)`);
     }
   }
 }
@@ -6426,6 +6456,14 @@ if (contextLabel !== 'ctx 50%') {
             'response ending, not to the text starting',
         );
       }
+      // The live run's body is never capped: its rows arrive into it, and the log's follow
+      // light is what keeps the newest one on screen — a second scroller would swallow that.
+      if (groupsBefore[0] && groupsBefore[0].classList.contains('steps-capped')) {
+        problems.push(
+          'the run that is still taking rows is capped — a live group scrolls with the log it is in, and only a group ' +
+            'the reader opens later reads in its own box',
+        );
+      }
       // The next call starts composing: its draft row and its group are appended now, and
       // the response above it ends with them.
       dispatch({ type: 'toolCallDelta', nodeId: NODE, index: 0, id: 'fin-b1', name: 'exec_command' });
@@ -6526,19 +6564,49 @@ if (contextLabel !== 'ctx 50%') {
     }
   }
 
-  // (g) Reaching the newest content is a read-finished signal of its own. A finished card's
-  // log starts released, so scrolling back to its bottom re-engages the light, and every
-  // group nobody is holding tucks itself away then (`settleStepsRead`). A group the reader
-  // opened by its header is not a hold on itself: the header is a plain toggle.
+  // (g) A reading position is not a fold event. The log's follow light re-engages at the
+  // bottom, and that used to fold every group nobody was holding (`settleStepsRead`) — which
+  // is the wrong moment twice over: the bottom of the log is where the newest group is, so
+  // the fold landed while the reader was scrolling *into* a run, and the shrink moved
+  // everything under them in the same frame. A group now folds when the turn says a step is
+  // finished printing (a response ends its round: `foldStepsAbove`, and `settleSteps` at the
+  // turn's end) or when the reader clicks its header. Scrolling folds nothing, in either
+  // direction, and no geometry is consulted.
   {
-    holdFixture();
-    const group = groupsOf()[0];
+    mountEmpty('done');
+    dispatch({
+      type: 'path',
+      ids: [NODE],
+      nodes: [
+        {
+          id: NODE,
+          status: 'done',
+          items: [
+            { kind: 'user', text: 'the ask' },
+            { kind: 'tool', id: 'read-a', name: 'read_file', args: '{"path":"a.ts"}', status: 'done', content: 'ok', ms: 5 },
+            { kind: 'assistant', text: 'between the two runs' },
+            { kind: 'tool', id: 'read-b', name: 'read_file', args: '{"path":"b.ts"}', status: 'done', content: 'ok', ms: 5 },
+            { kind: 'assistant', text: 'the response' },
+          ],
+        },
+      ],
+    });
+    const groups = groupsOf();
     const log = logOf();
-    if (!group || !log) {
-      problems.push('the read-finished fixture built no log or no steps group');
-    } else if (clickHead(group)) {
-      if (group.classList.contains('steps-folded')) {
+    if (groups.length !== 2 || !log) {
+      problems.push(`the scroll-fixture built ${groups.length} steps group(s), expected 2 (one per run)`);
+    } else {
+      for (const group of groups) clickHead(group);
+      if (groups[0].classList.contains('steps-folded') || groups[1].classList.contains('steps-folded')) {
         problems.push('opening a finished group by its header did not open it');
+      }
+      // A group the reader opens reads in its own capped box (`steps-capped`): a run of
+      // twenty-five steps used to grow the log by six hundred pixels and push the turn's
+      // answer off the card, so the reader had to choose between the steps and the response.
+      if (!groups[1].classList.contains('steps-capped')) {
+        problems.push(
+          'a group opened by its header is not capped — its rows would grow the log and push the final answer off the card',
+        );
       }
       log.scrollHeight = 600;
       log.clientHeight = 200;
@@ -6547,13 +6615,16 @@ if (contextLabel !== 'ctx 50%') {
       if (!handlers.length) {
         problems.push('the card log registered no scroll handler, so no scroll can be read as the reader’s move');
       }
-      // The reader's own move to the bottom: `handleScroll` re-engages the released light.
+      // Up and back down: the light releases and re-engages, and both groups stay exactly as
+      // the reader left them.
+      log.scrollTop = 200;
+      for (const handler of handlers) handler({ type: 'scroll' });
       log.scrollTop = 400;
       for (const handler of handlers) handler({ type: 'scroll' });
-      if (!group.classList.contains('steps-folded')) {
+      if (groups[0].classList.contains('steps-folded') || groups[1].classList.contains('steps-folded')) {
         problems.push(
-          'scrolling the log back to its bottom left an unheld group open — being at the newest content means what ' +
-            'was behind the reader has been read',
+          'scrolling the log folded a steps group — a reading position is not a fold event; a group folds when its ' +
+            'round ends or when the reader clicks its header',
         );
       }
     }
@@ -6564,6 +6635,11 @@ if (contextLabel !== 'ctx 50%') {
       'group hands its step details back and the click rebuilds them on the same rows',
   );
   notes.push('a group is held open by the thinking row the reader is reading, and folds the moment they close it');
+  notes.push(
+    'a group the reader opens reads in its own capped box (the live run is never capped), so a long run cannot push ' +
+      'the turn\'s answer off the card',
+  );
+  notes.push('scrolling a log folds nothing in either direction: a group folds when its round ends, or on a click');
   notes.push('a response ends at the next tool call: its markdown is rendered and the run above it folds');
   notes.push('a turn that answered only with its reasoning: a banner, then the thinking in the flow (live and repaint)');
 }
@@ -7998,15 +8074,15 @@ if (contextLabel !== 'ctx 50%') {
       problems.push('a tap (and a 2px wobble) moved the tree — the pan started before the drag slop was passed');
     }
 
-    // (e) The zones that scroll themselves keep doing it. `.node-work` is the card's one
-    // scroller, `.node-ask` the pinned ask, `.tool-detail` an expanded step's own box, and
-    // `#composer` its own pane — four zones whose scrolling is the browser's own, so a
-    // finger that landed in one may be neither cancelled (that is what switches the
-    // browser's touch scrolling off) nor panned by this layer. `.node-resize` is
-    // deliberately not among them: a corner is not a scroller, and the finger on it belongs
-    // to the card's resize (case (h)).
+    // (e) The zones that scroll themselves keep doing it. `.node-work` is the card's log,
+    // `.steps-body` an opened group's own capped box, `.node-ask` the pinned ask,
+    // `.tool-detail` an expanded step's own box, and `#composer` its own pane — five zones
+    // whose scrolling is the browser's own, so a finger that landed in one may be neither
+    // cancelled (that is what switches the browser's touch scrolling off) nor panned by this
+    // layer. `.node-resize` is deliberately not among them: a corner is not a scroller, and
+    // the finger on it belongs to the card's resize (case (h)).
     const zoneBefore = camera();
-    for (const zone of ['node-work', 'node-ask', 'tool-detail', 'composer']) {
+    for (const zone of ['node-work', 'steps-body', 'node-ask', 'tool-detail', 'composer']) {
       const zoneTarget = targetIn(zone);
       start(gestureEvent('touchstart', [touch(300, 400)], zoneTarget));
       const zoneMove = gestureEvent('touchmove', [touch(200, 500)], zoneTarget);
@@ -8390,7 +8466,7 @@ if (contextLabel !== 'ctx 50%') {
     }
 
     notes.push(
-      'touch: one finger pans a card 1:1 (and only once), a tap and a 2px wobble stay uncancelled, the four ' +
+      'touch: one finger pans a card 1:1 (and only once), a tap and a 2px wobble stay uncancelled, the five ' +
         'native-scroll zones neither pan nor cancel, a finger on the resize corner drags a wireframe and commits ' +
         'that size (a tap, a touchcancel and a second finger commit nothing), a 1.5× pinch frame scales by the 1.25 ' +
         'cap around the fingers\' midpoint, and a touch pointerdown starts neither a pointer drag nor a pointer ' +
@@ -8402,7 +8478,7 @@ if (contextLabel !== 'ctx 50%') {
 // --- Alt + wheel / Shift + wheel: the whole tree pans, from anywhere ------------
 // The wheel is the gesture that was already fully taken: ctrl/cmd scales the viewport,
 // shift pans sideways, a plain wheel over a native scroll zone belongs to that zone
-// (`.node-work`, `.node-ask`, `.tool-detail`, `#composer`) and a
+// (`.node-work`, `.steps-body`, `.node-ask`, `.tool-detail`, `#composer`) and a
 // plain wheel anywhere else zooms. Alt + wheel has to cut through all of it and pan the
 // tree up and down whatever the pointer is over — the composer lives *inside* a card,
 // so without it there is no way to move the camera while the cursor sits over a
@@ -8544,11 +8620,12 @@ if (contextLabel !== 'ctx 50%') {
     }
 
     // (b) + (c) The inner of a card is where this gesture earns its keep: every one of
-    // the four native scroll zones owns the *plain* wheel, and alt has to pan anyway —
+    // the five native scroll zones owns the *plain* wheel, and alt has to pan anyway —
     // one event per zone, each read off the camera, each cancelled. `node` / `node-head`
-    // stand for "a card", `tool-detail` for an expanded step, `composer` for the input dock
-    // that lives inside the checked-out card.
-    for (const zone of ['node', 'node-head', 'node-work', 'node-ask', 'tool-detail', 'composer']) {
+    // stand for "a card", `steps-body` for an opened group's own capped box, `tool-detail`
+    // for an expanded step, `composer` for the input dock that lives inside the checked-out
+    // card.
+    for (const zone of ['node', 'node-head', 'node-work', 'steps-body', 'node-ask', 'tool-detail', 'composer']) {
       const zoneBefore = camera();
       const event = sendWheel(
         wheelEvent(90, targetIn(zone), { altKey: true }),
@@ -8583,7 +8660,7 @@ if (contextLabel !== 'ctx 50%') {
     // behind their bail-out is a gesture that can only be swallowed — a card, a work log,
     // an ask, an expanded step and the composer then answer a shift wheel with nothing at
     // all. The delta is the x travel, negated, and the scale must not move.
-    for (const zone of ['node', 'node-head', 'node-work', 'node-ask', 'tool-detail', 'composer']) {
+    for (const zone of ['node', 'node-head', 'node-work', 'steps-body', 'node-ask', 'tool-detail', 'composer']) {
       const zoneBefore = camera();
       const event = sendWheel(
         wheelEvent(90, targetIn(zone), { shiftKey: true }),
@@ -9396,6 +9473,620 @@ if (contextLabel !== 'ctx 50%') {
     }
   }
   notes.push('prompt edit: the pencil floats in the ask\'s message bubble (over its top-right corner, so the ask reserves no gutter) on any turn card with a prompt (a running one included) and never a sidecar, Enter posts the node and the edited text, the pencil turns into an ✕ that cancels the edit like Esc does, a repaint leaves no textarea, Esc restores the ask');
+}
+
+// --- The card's file dock: what the turn touched, and the change behind a row -----
+// A card's steps say what each call did, one row at a time; the question a long run leaves
+// its reader with is *which* files it touched, and answering that is the dock's whole job
+// (`syncCardFiles` in `media/main.js`): one pinned row per file, between the log and the token
+// bar, drawn from the host's own list (`meta.files`, read out of the calls' unclipped
+// arguments) so a repaint, a reload and a mid-turn `cardFiles` all draw the same rows. The
+// change behind a row is the half the host does **not** ship: it is asked for once per path
+// (`loadFileChanges` -> `fileChanges`) and painted into that row's lazy `.file-detail` by the
+// **same** builder a tool row uses (`paintToolDetail`), so the dock and the log cannot
+// disagree about a call. Nothing here throws when it breaks: the dock lists the wrong files,
+// folds too early, or asks the host again on every click — which is exactly what a reader sees.
+{
+  const A = 'files-node';
+  const EMPTY = 'files-node-empty';
+  const MANY = 'files-node-many';
+  const node = (id, parentId, children, extra) =>
+    Object.assign(
+      {
+        id,
+        parentId,
+        children,
+        title: id,
+        status: 'done',
+        createdAt: 0,
+        preview: id,
+        usage: null,
+        size: null,
+        context: 'ok',
+      },
+      extra || {},
+    );
+  /** One fresh session holding `nodes`, with `focus` the checked-out card. */
+  const mount = (focus, nodes) => {
+    dispatch({ type: 'reset' });
+    dispatch({ type: 'tree', viewId: focus, activeId: null, rootId: focus, rootIds: [focus], nodes });
+    dispatch({ type: 'path', ids: [focus], nodes: [{ id: focus, status: 'done', items: [] }] });
+  };
+  const cardOf = (id) => {
+    for (const child of elementById('tree-canvas').children) {
+      if (child.dataset && child.dataset.id === id) return child;
+    }
+    return null;
+  };
+  /** Everything an element reads as text: the stub's `textContent` does not aggregate children. */
+  const textOf = (element) => {
+    if (!element) return '';
+    let out = element.textContent ? String(element.textContent) : '';
+    for (const child of element.children || []) out += textOf(child);
+    return out;
+  };
+  /** Every descendant of `element` carrying `name` (the stub's `querySelectorAll` sees none). */
+  const countClass = (element, name) => {
+    let n = 0;
+    for (const child of (element && element.children) || []) {
+      if (child.classList && child.classList.contains(name)) n++;
+      n += countClass(child, name);
+    }
+    return n;
+  };
+  const isHidden = (element) => !!element && element.classList.contains('hidden');
+  /** The one click handler an element registered, invoked the way a reader's click fires it. */
+  const click = (element) => {
+    const handler = element && element._listeners && element._listeners.click;
+    if (typeof handler !== 'function') return false;
+    handler({ type: 'click', preventDefault() {}, stopPropagation() {} });
+    return true;
+  };
+  const posts = (type) => posted.filter((message) => message && message.type === type);
+  const dockOf = (id) => {
+    const card = cardOf(id);
+    return card ? findByClass(card, 'node-files') : null;
+  };
+  /** The dock's rows, in the dock's own order (the head and the `+N more` line are not rows). */
+  const rowsOf = (id) => {
+    const dock = dockOf(id);
+    return ((dock && dock.children) || []).filter((child) => hasClass(child, 'file-row'));
+  };
+  const rowOf = (id, path) => rowsOf(id).filter((row) => (row.dataset || {}).path === path)[0] || null;
+  /** The dock's own line: the chevron, the `Edited N files` label and the `+N -M` chip. */
+  const headOf = (id) => {
+    const dock = dockOf(id);
+    return dock ? findByClass(dock, 'files-head') : null;
+  };
+  const labelOf = (id) => {
+    const head = headOf(id);
+    return head ? findByClass(head, 'files-label') : null;
+  };
+  /** The head's chip values, `[add, del]`, read the way a tool row's chip is. */
+  const headChip = (id) => {
+    const head = headOf(id);
+    const chip = head ? findByClass(head, 'tool-diff') : null;
+    const add = chip ? findByClass(chip, 'tool-diff-add') : null;
+    const del = chip ? findByClass(chip, 'tool-diff-del') : null;
+    return [add && textOf(add), del && textOf(del)];
+  };
+  /**
+   * The one `replace_in_file` sample a viewer of that kind is held to (the tool-row block above
+   * uses the same shape): an edit's diff rows are computed **in the webview** from the call's
+   * own arguments, so an argument-less sample could prove nothing about the surface.
+   */
+  const REPLACE_ARGS = JSON.stringify({ path: 'a.ts', oldText: 'one\ntwo', newText: 'one\nTWO' });
+  // Two **written** files. A read is deliberately not a row any more: it changes nothing, so
+  // there is no change to open and nothing to act on (the host does not even ship one).
+  const files = [
+    { path: 'a.ts', calls: ['files-write'], add: 2, del: 1 },
+    { path: 'docs/c.md', calls: ['files-write-c'], add: 5, del: 0 },
+  ];
+
+  // (1) The dock as a card paints it: the same docked line the token bar is (an index that
+  // scrolls away with the log it indexes is not an index), a head that counts **rows** — a
+  // file read twice is one file read — and one row per file with the marks its calls earned.
+  mount(A, [node(A, null, [], { files })]);
+  const card = cardOf(A);
+  const dock = dockOf(A);
+  if (!card || !dock) {
+    problems.push('the file-dock fixture rendered no card (or no `.node-files` element) — nothing below can say anything');
+  } else {
+    const body = findByClass(card, 'node-body');
+    const order = ((body && body.children) || [])
+      .map((child) =>
+        hasClass(child, 'node-work-wrap')
+          ? 'log'
+          : hasClass(child, 'node-files')
+            ? 'files'
+            : hasClass(child, 'node-usage')
+              ? 'usage'
+              : null,
+      )
+      .filter(Boolean);
+    if (order.indexOf('files') < 0 || order.indexOf('log') < 0 || order.indexOf('usage') < 0) {
+      problems.push(
+        `the card's body holds ${JSON.stringify(order)}, expected the log, the file dock and the token bar together`,
+      );
+    } else if (!(order.indexOf('log') < order.indexOf('files') && order.indexOf('files') < order.indexOf('usage'))) {
+      problems.push(
+        `the card's body orders ${JSON.stringify(order)}, expected the file dock between the log and the token bar — ` +
+          'an index that scrolls away with the log it indexes is not an index',
+      );
+    }
+    if (isHidden(dock)) {
+      problems.push('a card whose turn wrote two files keeps its dock `hidden` — the list arrived and is not shown');
+    }
+    // (1) The dock is **one folded line** at rest: the chevron, `Edited N files` and the
+    // turn's own `+N -M` chip, and not one row built before the reader asks for them.
+    if (rowsOf(A).length !== 0) {
+      problems.push(
+        `the dock built ${rowsOf(A).length} row(s) before it was opened — it is one line at rest, so a card costs a line`,
+      );
+    }
+    const head = headOf(A);
+    if (!head) {
+      problems.push('the file dock carries no `.files-head` — the line is the whole summary at rest');
+    } else {
+      const label = labelOf(A);
+      const labelText = label ? textOf(label) : '';
+      if (labelText !== 'Edited 2 files') {
+        problems.push(
+          `the dock's line reads ${JSON.stringify(textOf(head))}, expected "Edited 2 files" for two written files ` +
+            '(the count is files, not calls)',
+        );
+      }
+      const totals = headChip(A);
+      if (totals[0] !== '+7' || totals[1] !== '-1') {
+        problems.push(
+          `the dock's line carries ${JSON.stringify(totals)} as its line diff, expected "+7" and "-1" — the turn's own ` +
+            'totals, in the chip a tool row wears',
+        );
+      }
+      if (!hasClass(head, 'jump')) {
+        problems.push('the dock\'s line is not marked as a jump — the click that opens the files has no pointer');
+      }
+      posted.length = 0;
+      if (!click(head)) {
+        problems.push('the dock\'s line has no click handler — the files can never be unfolded');
+      }
+    }
+    // (2) The line unfolded: one row per written file, each wearing its own `+N -M` chip.
+    const want = [
+      ['a.ts', '+2', '-1'],
+      ['docs/c.md', '+5', null],
+    ];
+    if (rowsOf(A).length !== want.length) {
+      problems.push(`the opened dock lists ${rowsOf(A).length} row(s) for ${want.length} files, expected exactly one row per file`);
+    }
+    for (const [path, addText, delText] of want) {
+      const row = rowOf(A, path);
+      if (!row) {
+        problems.push(`the opened dock lists no row for ${path} — a file the turn wrote is missing from the index`);
+        continue;
+      }
+      const chipEl = findByClass(row, 'file-chip');
+      const chip = chipEl ? findByClass(chipEl, 'tool-diff') : null;
+      const addChip = chip ? findByClass(chip, 'tool-diff-add') : null;
+      const delChip = chip ? findByClass(chip, 'tool-diff-del') : null;
+      const got = [addChip && textOf(addChip), delChip && textOf(delChip)];
+      if (got[0] !== addText || got[1] !== (delText || null)) {
+        problems.push(
+          `the row for ${path} carries ${JSON.stringify(got)} as its line diff, expected ${JSON.stringify([addText, delText])} ` +
+            '— the dock wears the same chip a tool row does',
+        );
+      }
+    }
+    const aRow = rowOf(A, 'a.ts');
+    const chipEl = aRow ? findByClass(aRow, 'file-chip') : null;
+
+    // (3) A row's chip is the click target: the change behind the row is asked for **once**
+    // per path (`loadFileChanges`), and the answer paints it with the same viewer a tool row
+    // builds — one builder, so the dock and the log cannot read differently.
+    if (!chipEl || !hasClass(chipEl, 'jump')) {
+      problems.push("a row's chip is not marked as a jump — the change behind the row cannot be opened");
+    } else {
+      posted.length = 0;
+      if (!click(chipEl)) {
+        problems.push("a row's chip has no click handler — the change behind the row cannot be opened");
+      } else {
+        const asked = posts('loadFileChanges');
+        if (asked.length !== 1) {
+          problems.push(
+            `a click on a row's chip posted ${asked.length} \`loadFileChanges\` message(s), expected exactly 1`,
+          );
+        } else if (asked[0].id !== A || asked[0].path !== 'a.ts') {
+          problems.push(
+            `the \`loadFileChanges\` names ${JSON.stringify(asked[0])}, expected the card's own node id (${A}) and the ` +
+              'row\'s path ("a.ts")',
+          );
+        }
+        if (!aRow) {
+          problems.push('the written row vanished before its detail could be checked');
+        } else {
+          const openedDetail = findByClass(aRow, 'file-detail');
+          if (!openedDetail || isHidden(openedDetail)) {
+            problems.push('a row the reader opened shows no `.file-detail` — the change has nowhere to land');
+          } else if (findByClass(openedDetail, 'tool-detail') || findByClass(openedDetail, 'file-change')) {
+            problems.push('a row painted a change before the host answered — the detail may only say it is waiting');
+          }
+        }
+        // A second click changes nothing about the request: it is already on its way, so the
+        // row may fold and reopen without a second `loadFileChanges` going out.
+        posted.length = 0;
+        click(chipEl); // folds the row
+        click(chipEl); // reopens it, still waiting
+        if (posts('loadFileChanges').length !== 0) {
+          problems.push(
+            `clicking the chip again posted ${posts('loadFileChanges').length} more \`loadFileChanges\` — the request ` +
+              'already out is not sent a second time',
+          );
+        }
+        // The host's answer: one call, in the shape a tool row renders (its own clock included).
+        dispatch({
+          type: 'fileChanges',
+          nodeId: A,
+          path: 'a.ts',
+          calls: [
+            {
+              id: 'files-write',
+              name: 'replace_in_file',
+              args: REPLACE_ARGS,
+              content: 'Replaced one occurrence in a.ts.',
+              diff: { add: 1, del: 1 },
+              error: null,
+              startedAt: Date.now() - 200,
+              ms: 200,
+            },
+          ],
+        });
+        const open = aRow ? findByClass(aRow, 'file-detail') : null;
+        if (!open || isHidden(open)) {
+          problems.push("the answer to `loadFileChanges` painted nothing — the open row's `.file-detail` is still folded");
+        } else {
+          const change = findByClass(open, 'file-change');
+          if (!change) {
+            problems.push('the answer produced no `.file-change` in the open row — one call is one change block');
+          } else {
+            // No per-call head: the row above already carries the path and the turn's `+N -M`,
+            // and the viewer's own head repeats the path. A verb line here said it a third time.
+            if (findByClass(change, 'file-change-head')) {
+              problems.push(
+                'the change repeats the row\'s facts in a `.file-change-head` — the path and the counts are already ' +
+                  'on the row above and in the viewer\'s own head',
+              );
+            }
+            const viewer = findByClass(change, 'tool-detail');
+            if (!viewer) {
+              problems.push(
+                'the change carries no `.tool-detail` — the dock built its own box instead of the one builder both ' +
+                  'surfaces share',
+              );
+            } else {
+              const diffView = findByClass(viewer, 'diff-view');
+              if (!diffView) {
+                problems.push(
+                  'a `replace_in_file` change renders no `.diff-view` — the same sample-per-kind rule the tool rows ' +
+                    'are held to',
+                );
+              } else {
+                const addCount = findByClass(diffView, 'diff-count-add');
+                const delCount = findByClass(diffView, 'diff-count-del');
+                if (!addCount || textOf(addCount) !== '+1') {
+                  problems.push(
+                    `a change's diff head reads ${JSON.stringify(addCount && textOf(addCount))}, expected "+1" from the ` +
+                      'sample arguments',
+                  );
+                }
+                if (!delCount || textOf(delCount) !== '-1') {
+                  problems.push(
+                    `a change's diff head reads ${JSON.stringify(delCount && textOf(delCount))}, expected "-1" from the ` +
+                      'sample arguments',
+                  );
+                }
+                const windowEl = findByClass(diffView, 'diff-window');
+                const windowRows = (windowEl && windowEl.children) || [];
+                const painted = (cls, text) =>
+                  windowRows.some((row) => hasClass(row, cls) && textOf(row).indexOf(text) >= 0);
+                if (!windowRows.length) {
+                  problems.push("the change's diff surface painted no rows — the virtual window is empty");
+                } else if (!painted('del', 'two') || !painted('add', 'TWO')) {
+                  problems.push(
+                    "the change's diff surface does not carry the removed line as `del` and the added one as `add` — " +
+                      'the sample arguments are not reaching the viewer',
+                  );
+                }
+              }
+            }
+          }
+          // The answer is kept even while the row is closed (`card._fileCalls`): reopening paints
+          // from it, and the host is not asked again.
+          posted.length = 0;
+          click(chipEl); // folds the row
+          click(chipEl); // reopens it
+          if (posts('loadFileChanges').length !== 0) {
+            problems.push(
+              'reopening a row the host already answered posted another `loadFileChanges` — the answer in hand is ' +
+                'what the row paints from',
+            );
+          }
+          const again = aRow ? findByClass(aRow, 'file-detail') : null;
+          if (!again || isHidden(again) || !findByClass(again, 'diff-view')) {
+            problems.push('reopening a row the host answered lost the change — a closed row keeps what it painted');
+          }
+        }
+      }
+    }
+
+    // (3) The path is a jump to the file itself, and it travels **whole**: the webview never
+    // resolves a path (the host does), so what a click posts is the row's own string — and the
+    // path is fitted, because a path is cut from its directories and never from its name.
+    const cRow = rowOf(A, 'docs/c.md');
+    const pathEl = cRow ? findByClass(cRow, 'file-path') : null;
+    if (!pathEl || !hasClass(pathEl, 'path-fit')) {
+      problems.push(
+        "a file row's path is not fitted (`path-fit`) — a long path would be clipped at its box instead of shortened " +
+          'from the left, with the file name kept whole',
+      );
+    } else if (!hasClass(pathEl, 'jump')) {
+      problems.push("a file row's path is not marked as a jump — the file it names opens nothing");
+    } else {
+      posted.length = 0;
+      if (!click(pathEl)) {
+        problems.push("a file row's path has no click handler — the file cannot be opened from the dock");
+      } else {
+        const opened = posts('openFile');
+        if (opened.length !== 1) {
+          problems.push(`a click on a file row's path posted ${opened.length} \`openFile\` message(s), expected exactly 1`);
+        } else if (opened[0].path !== 'docs/c.md') {
+          problems.push(
+            `a click on a file row's path posted ${JSON.stringify(opened[0])}, expected the row's whole path ("docs/c.md")`,
+          );
+        }
+      }
+    }
+  }
+
+  // (4) One file is one change: a file written twice opens into the **net** diff (the first
+  // call's before, the last call's after), not two stacked diffs of an intermediate state.
+  const cRowW = rowOf(A, 'docs/c.md');
+  if (cRowW) {
+    const chip = findByClass(cRowW, 'file-chip');
+    posted.length = 0;
+    if (chip) click(chip);
+    dispatch({
+      type: 'fileChanges',
+      nodeId: A,
+      path: 'docs/c.md',
+      calls: [
+        {
+          id: 'files-write-c1',
+          name: 'replace_in_file',
+          args: JSON.stringify({ path: 'docs/c.md' }),
+          content: 'Replaced one occurrence in docs/c.md.',
+          write: { before: 'one\ntwo', after: 'one\nTWO' },
+          startedAt: Date.now() - 300,
+          ms: 300,
+        },
+        {
+          id: 'files-write-c2',
+          name: 'append_file',
+          args: JSON.stringify({ path: 'docs/c.md' }),
+          content: 'Appended to docs/c.md (1 lines added, 3 lines total).',
+          write: { before: 'one\nTWO', after: 'one\nTWO\nthree' },
+          startedAt: Date.now() - 200,
+          ms: 200,
+        },
+      ],
+    });
+    const mergedDetail = findByClass(cRowW, 'file-detail');
+    const changes = mergedDetail
+      ? (mergedDetail.children || []).filter((child) => hasClass(child, 'file-change'))
+      : [];
+    if (changes.length !== 1) {
+      problems.push(
+        `a file written twice opens into ${changes.length} change block(s), expected 1 — a row is a file, so it ` +
+          'shows the change the card made to that file, not one block per call',
+      );
+    } else {
+      const view = findByClass(changes[0], 'tool-detail');
+      const diff = view ? findByClass(view, 'diff-view') : null;
+      const windowEl = diff ? findByClass(diff, 'diff-window') : null;
+      const rows = (windowEl && windowEl.children) || [];
+      const painted = (cls, text) => rows.some((r) => hasClass(r, cls) && textOf(r).indexOf(text) >= 0);
+      if (!painted('del', 'two') || !painted('add', 'three')) {
+        problems.push(
+          "the merged change does not span the first call's before and the last call's after — a file written " +
+            'twice would show only part of its net change',
+        );
+      }
+    }
+  }
+
+  // (5) The empty case, both ways: a card whose turn touched no file shows no dock, and the
+  // mid-turn re-send of an empty list takes the rows away again — `cardFiles` **replaces** the
+  // list, so a file a re-description drops must leave the dock with it.
+  dispatch({ type: 'cardFiles', nodeId: A, files: [] });
+  {
+    const cleared = dockOf(A);
+    if (!cleared || !isHidden(cleared)) {
+      problems.push(
+        'a `cardFiles` re-sending an empty list left the dock on screen — the list is replaced, never merged with the ' +
+          'one the card already had',
+      );
+    } else if ((cleared.children || []).length > 0 || countClass(cleared, 'file-row') > 0) {
+      problems.push(
+        'an empty `cardFiles` hid the dock but kept its rows — a stale list under a folded dock is one message away ' +
+          'from showing files this card no longer touched',
+      );
+    }
+  }
+  mount(EMPTY, [node(EMPTY, null, [])]);
+  {
+    const emptyDock = dockOf(EMPTY);
+    if (!emptyDock) {
+      problems.push('a card whose turn touched no file has no `.node-files` element at all — the dock is created with the card');
+    } else if (!isHidden(emptyDock)) {
+      problems.push('a card whose turn touched no file shows a file dock — there is nothing to index');
+    }
+  }
+
+  // (6) More files than the dock lists: it stops at six rows (`FILE_ROWS_MAX`) behind a
+  // `+N more` line, and activating that line is what shows the rest — for the rest of the
+  // card's life, because the reader asked.
+  const many = [];
+  for (let i = 1; i <= 8; i++) {
+    many.push({ path: 'many/f' + i + '.txt', calls: ['many-' + i], add: 1, del: 0 });
+  }
+  mount(MANY, [node(MANY, null, [], { files: many })]);
+  {
+    // The dock is **folded at rest**: the rows exist only after the reader opens the line.
+    click(headOf(MANY));
+    const listed = rowsOf(MANY);
+    if (listed.length !== 6) {
+      problems.push(
+        `a dock of 8 files lists ${listed.length} row(s), expected the 6 it stops at (the rest fold behind "+2 more")`,
+      );
+    }
+    const dockMany = dockOf(MANY);
+    const more = dockMany ? findByClass(dockMany, 'files-more') : null;
+    if (!more) {
+      problems.push('a dock with 8 files has no `.files-more` line — two of its files would simply be missing');
+    } else if (textOf(more) !== '+2 more') {
+      problems.push(`the folded line reads ${JSON.stringify(textOf(more))}, expected "+2 more"`);
+    } else if (!hasClass(more, 'jump')) {
+      problems.push('the `.files-more` line is not marked as a jump — nothing says the folded rows can be reached');
+    } else if (!click(more)) {
+      problems.push('the `.files-more` line has no click handler — the folded rows cannot be reached at all');
+    } else {
+      const all = rowsOf(MANY);
+      const paths = all.map((row) => (row.dataset || {}).path);
+      if (all.length !== 8) {
+        problems.push(`activating the folded line shows ${all.length} row(s), expected every one of the 8 files`);
+      } else if (paths.join(',') !== many.map((file) => file.path).join(',')) {
+        problems.push(
+          `activating the folded line shows ${JSON.stringify(paths)}, expected the host's own order ` +
+            `(${JSON.stringify(many.map((file) => file.path))})`,
+        );
+      }
+      if (dockOf(MANY) && findByClass(dockOf(MANY), 'files-more')) {
+        problems.push('the `.files-more` line is still on screen after it was activated — every row is shown now');
+      }
+    }
+  }
+
+  // (6) A written file is a real diff, in the log as well as in the dock: both sides come
+  // from the host (`DisplayItem.write`), because a `write_file` has no old side in its own
+  // arguments — its kind is a code surface, so without the pair the change has no red.
+  {
+    const W = 'write-diff-node';
+    // One `path` carrying the items: a **second** path for a card that already rendered is
+    // skipped on purpose (`_itemsRendered`), so the fixture has to arrive in the first one.
+    dispatch({ type: 'reset' });
+    dispatch({ type: 'tree', viewId: W, activeId: null, rootId: W, nodes: [node(W, null, [])] });
+    dispatch({
+      type: 'path',
+      ids: [W],
+      nodes: [
+        {
+          id: W,
+          status: 'done',
+          items: [
+            {
+              kind: 'tool',
+              id: 'wd-1',
+              name: 'write_file',
+              args: JSON.stringify({ path: 'a.ts', content: 'one\nTWO' }),
+              content: 'Wrote a.ts (2 lines, LF). (+1 -1)',
+              diff: { add: 1, del: 1 },
+              write: { before: 'one\ntwo', after: 'one\nTWO' },
+              status: 'done',
+              ms: 5,
+            },
+          ],
+        },
+      ],
+    });
+    const wCard = cardOf(W);
+    // A finished card's run is lazy (`paintStepsBody`): the row is built by the click that
+    // opens its group, so the diff exists only after that click.
+    const wGroup = wCard ? findByClass(wCard, 'steps') : null;
+    if (wGroup) click(findByClass(wGroup, 'steps-head'));
+    /** `findByClass` reads **direct** children; the row lives inside the group's body. */
+    const deepFind = (root, name) => {
+      for (const child of (root && root.children) || []) {
+        if (child.classList && child.classList.contains(name)) return child;
+        const hit = deepFind(child, name);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const row = deepFind(wCard, 'tool');
+    const detail = row ? deepFind(row, 'tool-detail') : null;
+    const view = detail ? deepFind(detail, 'diff-view') : null;
+    if (!view) {
+      problems.push(
+        'a `write_file` item carrying both sides of its write renders no `.diff-view` — a full overwrite would go ' +
+          'back to a code surface with no red and no green',
+      );
+    } else {
+      const windowEl = deepFind(view, 'diff-window');
+      const rows = (windowEl && windowEl.children) || [];
+      const painted = (cls, text) => rows.some((r) => hasClass(r, cls) && textOf(r).indexOf(text) >= 0);
+      if (!painted('del', 'two') || !painted('add', 'TWO')) {
+        problems.push(
+          'a written file\'s diff does not carry the replaced line as `del` and the new one as `add` — the stored ' +
+            'pair is not reaching the viewer',
+        );
+      }
+      const addCount = findByClass(view, 'diff-count-add');
+      if (!addCount || textOf(addCount) !== '+1') {
+        problems.push(`a written file's diff head reads ${JSON.stringify(addCount && textOf(addCount))}, expected "+1"`);
+      }
+    }
+    if (detail && findByClass(detail, 'code-view')) {
+      problems.push('a written file still renders its code surface — the stored pair is only an addition, not a swap');
+    }
+  }
+
+  // (7) An answer for a card the tree no longer has: the mounts above dropped `A`, and a
+  // `fileChanges` naming it has to be ignored rather than thrown — a webview callback that
+  // throws is silent in the real UI, so a regression here reads as "the dock just stopped".
+  if (cardOf(A)) {
+    problems.push('the file-dock fixture still holds its retired card — the missing-card answer below would prove nothing');
+  }
+  if (
+    dispatch({
+      type: 'fileChanges',
+      nodeId: A,
+      path: 'a.ts',
+      calls: [
+        {
+          id: 'files-write',
+          name: 'replace_in_file',
+          args: REPLACE_ARGS,
+          content: 'Replaced one occurrence in a.ts.',
+          diff: { add: 1, del: 1 },
+          error: null,
+          startedAt: 0,
+          ms: 1,
+        },
+      ],
+    })
+  ) {
+    problems.push(
+      'a `fileChanges` for a node the tree no longer has threw — the answer has no card to paint and must be dropped ' +
+        'in silence (a webview callback that throws leaves no trace at all)',
+    );
+  }
+
+  notes.push(
+    'the file dock: pinned between the log and the token bar, **one folded line** at rest (`Edited N files` and the ' +
+      "turn's own +N -M chip), the rows built only by the click that unfolds it, each row a chip and a fitted " +
+      '`openFile` jump, with one `loadFileChanges` per path answered into that row with the tool row\'s own diff ' +
+      'viewer, no dock without files (and an empty `cardFiles` takes it away), 8 files folding to 6 behind "+2 more" ' +
+      'until that line is activated, and a silent drop for an answer whose card the tree has dropped',
+  );
 }
 
 // --- report ------------------------------------------------------------------

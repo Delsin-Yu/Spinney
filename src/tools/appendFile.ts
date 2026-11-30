@@ -20,7 +20,7 @@ export const appendFileTool: AgentTool = {
       },
     },
   },
-  async execute(args, signal) {
+  async execute(args, signal, ctx) {
     ensureNotAborted(signal);
     const filePath = resolvePath(String(args.path ?? ''));
     const content = String(args.content ?? '');
@@ -38,6 +38,8 @@ export const appendFileTool: AgentTool = {
       ? applyEol(toLf(content), detectEol(existing))
       : content;
     await fs.promises.appendFile(filePath, finalContent, 'utf8');
+    // The replaced side is the file as it was read; the new side is what is on disk now.
+    ctx?.onFileWritten?.({ path: filePath, before: existing, after: existing + finalContent });
     // `split('\n').length` is the count write_file reports, so "lines total" here
     // agrees with the "Wrote … (N lines)" answer for the same bytes; an absent
     // file contributes nothing rather than the empty string's phantom first line.

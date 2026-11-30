@@ -20,7 +20,7 @@ export const replaceInFileTool: AgentTool = {
       },
     },
   },
-  async execute(args, signal) {
+  async execute(args, signal, ctx) {
     ensureNotAborted(signal);
     const filePath = resolvePath(String(args.path ?? ''));
     const oldText = String(args.oldText ?? '');
@@ -54,7 +54,11 @@ export const replaceInFileTool: AgentTool = {
     // dollar-quote and double-dollar patterns (String.replace semantics), silently
     // mangling the file; the function form inserts newText verbatim.
     const result = matchContent.replace(matchOld, () => matchNew);
-    await fs.promises.writeFile(filePath, applyEol(result, eol), 'utf8');
+    const after = applyEol(result, eol);
+    await fs.promises.writeFile(filePath, after, 'utf8');
+    // Both whole versions are in hand (the file was read to locate the text), so the card
+    // draws a file-level diff rather than this fragment — see `ToolRunContext`.
+    ctx?.onFileWritten?.({ path: filePath, before: content, after });
     // Both versions are already in hand (the whole file, in canonical LF), so this is a
     // real line diff of the edit rather than a count of the replaced block.
     return `Replaced one occurrence in ${filePath}.${lineDiffSuffix(lineDiff(matchContent, result))}`;

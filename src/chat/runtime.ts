@@ -41,6 +41,7 @@ import {
   AgentEvent,
   ChatMessage,
   ContentPart,
+  FileWriteEvent,
   ThinkingEffort,
   ToolDefinition,
   Usage,
@@ -119,6 +120,9 @@ import { BackgroundTask } from '../tools/background';
 import { formatDuration } from '../duration';
 import { defaultSessionTitle, isDefaultSessionTitle } from '../i18n';
 import { BackgroundHub, BackgroundOwner } from './backgroundHub';
+// The card's file dock: which file a tool call touched (`fileAccessOf`, read from the
+// unclipped arguments) and the rows a dock draws from a node's own items.
+import { cardFilesFromItems, fileAccessOf } from './cardFiles';
 // The attach button's dialog, routed by extension (§9), and the one normaliser that turns a
 // chosen file inside the agent root into the relative path a `@` pick inserts. The picker
 // keeps that function as an argument on purpose (see `handlePickAttachment`), so the import
@@ -193,6 +197,16 @@ export function toolTitleFromArgs(args: unknown): string | undefined {
 
 /** The longest one-line step label the UI shows (the schema asks for ~60). */
 const TOOL_TITLE_MAX = 60;
+
+/**
+ * How much of **each side** of a written file a card keeps (`DisplayItem.write`).
+ *
+ * A diff of 32 KiB of text is already far more than anyone reads in a 320 px surface, and
+ * the two strings live in the session file for the life of the node: a 10 MB write must not
+ * become a 20 MB item. A side that was cut is reported as `truncated`, which the viewer says
+ * out loud rather than drawing a diff that stops in the middle as if it were the whole change.
+ */
+const WRITE_TEXT_CAP = 32 * 1024;
 
 /**
  * The line diff a file-modifying tool appended to its result (` (+12 -3)`, from
@@ -964,6 +978,17 @@ export class SessionRuntime {
   /** Live turns, keyed by the node each is bound to. P3: several may coexist. */
   readonly runs = new Map<string, TurnRun>();
 
+  /**
+   * The files a running call wrote, per node, until that call's `toolEnd` claims them.
+   *
+   * The tool reports its write **inside** `execute`, and the runtime only learns which call
+   * it was when the result arrives — the sink has no idea whose call it is. One node runs
+   * one tool at a time (the agent awaits each call), so what lands between a call's
+   * `toolStart` and its `toolEnd` is exactly that call's, and a queue per node is all the
+   * bookkeeping that needs.
+   */
+  private readonly pendingWrites = new Map<string, FileWriteEvent[]>();
+
   /** Concurrency pool for the main agent's level-1 sub-agents (per session). */
   readonly subAgentPool: SubAgentPool;
   /** Per-parent count of level-2 sub-agents spawned (budgeted by maxLevel2Subagents). */
@@ -1433,6 +1458,11 @@ export class SessionRuntime {
         // is the card's declaration, and the token it needs is that card's provider's —
         // resolved live, so an edit in the Model Cards page applies to the next call.
         tools.setWebCard(() => this.cardForNode(node));
+        // The three writers hand the host **both sides** of what they just wrote
+        // (`FileWriteEvent`: the bytes they replaced and the bytes they left). The card's
+        // diff is therefore this turn's own text, taken while the tool still had it — a
+        // re-read by the host would race the next writer to the same file.
+        tools.setFileWrites((change) => this.noteFileWrite(node.id, change));
       }
       const agent = new Agent(this.clients, tools, (event) => this.handleAgentEventFor(node, event));
       agent.setCard(this.cardForNode(node));
@@ -2616,6 +2646,10 @@ export class SessionRuntime {
       // checked out wears it on its outline; it is computed here, at payload time, so there
       // is no stored percentage that could go stale.
       cachePct: nodeCacheRate(node) ?? null,
+      // The card's file dock rows, computed **here** because the row cannot yield them: a
+      // finished node's row is a two-item summary (`nodeRowItems`), so the calls' `file`
+      // fields are not on the wire for the webview to derive the dock from.
+      files: cardFilesFromItems(node.displayItems),
       contextBaseId: node.contextBaseId,
       // The epoch this node starts, when it starts one: it is what a new tree is copied
       // from and what a diagnostic names.
@@ -2696,6 +2730,9 @@ export class SessionRuntime {
       return {
         id,
         status: node.status,
+        // The same dock rows `treeMessage` ships, for the same reason: this row's `items`
+        // are a summary for a finished node, so the dock is not derivable from them.
+        files: cardFilesFromItems(node.displayItems),
         ...this.nodeRowItems(node, 'path'),
       };
     });
@@ -2843,6 +2880,26 @@ export class SessionRuntime {
       return;
     }
     this.postItems(node, 'nodeItems');
+  }
+
+  /**
+   * A card's file dock asked for the calls that touched **one path** (`fileChanges`, posted
+   * by the webview when a dock row is opened). The `files` rows a `tree` / `path` row carries
+   * hold the dock itself (`cardFilesFromItems`); this is the per-row half — the calls behind
+   * one of them, clipped by the same clipper `postItems` uses, in transcript order, so a row
+   * opens into the steps that touched the file and never into a re-sorted list.
+   *
+   * An id this session does not have answers nothing, exactly like `onNodeItems` above.
+   */
+  onFileChanges(nodeId: string, path: string): void {
+    const node = this.session.nodes[nodeId];
+    if (!node) {
+      return;
+    }
+    const calls = node.displayItems
+      .filter((it) => it.kind === 'tool' && it.file?.path === path)
+      .map(clipDisplayItem);
+    this.post({ type: 'fileChanges', nodeId, path, calls });
   }
 
   /**
@@ -5298,6 +5355,10 @@ export class SessionRuntime {
             id: event.id,
             name: event.name,
             args: clipForUi(event.args, 8 * 1024),
+            // The file this call touches, read from the **unclipped** arguments: the stored
+            // `args` are clipped (8 KiB) and a path past the cut would be lost, so the path
+            // is parsed once here and stays a fact of the item.
+            file: fileAccessOf(event.name, event.args),
             // The model's own label for this step, stored on the item: the UI's row
             // reads it back on a repaint instead of deriving one from (the clipped)
             // arguments. Absent when the call carried no `title`.
@@ -5322,16 +5383,23 @@ export class SessionRuntime {
       case 'toolEnd':
         if (run) {
           const result = takeLineDiff(event.content);
-          this.updateToolItem(run, event.id, result.content, event.ms, result.diff);
+          const write = this.takeFileWrite(run.nodeId);
+          this.updateToolItem(run, event.id, result.content, event.ms, result.diff, write);
           this.post({
             type: 'toolEnd',
             id: event.id,
             name: event.name,
             content: clipForUi(result.content),
             diff: result.diff,
+            write,
             nodeId: run.nodeId,
             ms: event.ms,
           });
+          // The dock's rows change when a call that touches a file **ends** (its ops and
+          // its +/- are only known now). The event carries no arguments, so the item that
+          // just ended is the only place the path lives.
+          const ended = run.node.displayItems.find((it) => it.kind === 'tool' && it.id === event.id);
+          if (ended && ended.file) this.post({ type: 'cardFiles', nodeId: run.nodeId, files: cardFilesFromItems(run.node.displayItems) });
         }
         break;
       case 'retry':
@@ -5534,12 +5602,59 @@ export class SessionRuntime {
     }
   }
 
+  /**
+   * A tool wrote a file: hold both sides until the call that did it ends (`takeFileWrite`).
+   *
+   * The tool reports **inside** `execute`, and this runtime only learns which call it was
+   * when the result arrives, so nothing is attributed here — the queue is drained by the
+   * `toolEnd` that closes the call. One node runs one tool at a time, which is what makes
+   * that attribution exact.
+   */
+  private noteFileWrite(nodeId: string, change: FileWriteEvent): void {
+    let queue = this.pendingWrites.get(nodeId);
+    if (!queue) {
+      queue = [];
+      this.pendingWrites.set(nodeId, queue);
+    }
+    queue.push(change);
+  }
+
+  /**
+   * The writes the call that just ended made, as one before/after pair: the first write's
+   * `before` is what the file held when the call started, the last write's `after` is what
+   * it left. Both sides are cut to `WRITE_TEXT_CAP` **here**, once — the session file carries
+   * them for the life of the node — and a cut side is flagged, so the viewer can say so
+   * instead of drawing half a change as the whole one.
+   */
+  private takeFileWrite(nodeId: string): DisplayItem['write'] | undefined {
+    const queue = this.pendingWrites.get(nodeId);
+    if (!queue || queue.length === 0) {
+      return undefined;
+    }
+    this.pendingWrites.delete(nodeId);
+    const first = queue[0];
+    const last = queue[queue.length - 1];
+    let truncated = false;
+    let before = first.before;
+    let after = last.after;
+    if (before.length > WRITE_TEXT_CAP) {
+      before = sliceText(before, WRITE_TEXT_CAP);
+      truncated = true;
+    }
+    if (after.length > WRITE_TEXT_CAP) {
+      after = sliceText(after, WRITE_TEXT_CAP);
+      truncated = true;
+    }
+    return { before, after, truncated: truncated || undefined };
+  }
+
   private updateToolItem(
     run: TurnRun,
     id: string,
     content: string,
     ms: number,
     diff?: { add: number; del: number },
+    write?: { before: string; after: string; truncated?: boolean },
   ): void {
     const item = run.items.find((it) => it.kind === 'tool' && it.id === id);
     if (item) {
@@ -5548,6 +5663,9 @@ export class SessionRuntime {
       // The line diff of a file-modifying call, taken off the result by the caller: it
       // is stored with the item so the card's chip is still there after a repaint.
       if (diff) item.diff = diff;
+      // Both sides of the write, straight from the tool (see `noteFileWrite`): the card
+      // draws a real diff from them, and the fragment in `args` is not involved.
+      if (write) item.write = write;
       // `item.title` is deliberately untouched: it was read out of the call's
       // arguments when the item was created (`toolTitleFromArgs`) and the update
       // carries no arguments to read it from again — a step's label may not
@@ -6261,8 +6379,14 @@ export class SessionRuntime {
       case 'toolEnd':
         {
           const result = takeLineDiff(event.content);
-          this.commitSubToolResult(items, event.id, result.content, event.ms, result.diff);
-          this.post({ type: 'toolEnd', id: event.id, name: event.name, content: clipForUi(result.content), diff: result.diff, nodeId: id, ms: event.ms });
+          const write = this.takeFileWrite(id);
+          this.commitSubToolResult(items, event.id, result.content, event.ms, result.diff, write);
+          this.post({ type: 'toolEnd', id: event.id, name: event.name, content: clipForUi(result.content), diff: result.diff, write, nodeId: id, ms: event.ms });
+          // The sub-agent half of the card's file dock: same rule as the main handler —
+          // post `cardFiles` when the call that just ended carries a file, because the
+          // event itself has no arguments and the item is where the path lives.
+          const ended = items.find((it) => it.kind === 'tool' && it.id === event.id);
+          if (ended && ended.file) this.post({ type: 'cardFiles', nodeId: id, files: cardFilesFromItems(items) });
         }
         break;
       case 'usage':
@@ -6322,6 +6446,9 @@ export class SessionRuntime {
       id,
       name,
       args: clipForUi(args, 8 * 1024),
+      // The same field the main handler stores (see `handleAgentEventFor`): read from the
+      // unclipped `args`, because the copy above is clipped.
+      file: fileAccessOf(name, args),
       title: toolTitleFromArgs(args),
       status: 'running',
       startedAt,
@@ -6334,12 +6461,14 @@ export class SessionRuntime {
     content: string,
     ms: number,
     diff?: { add: number; del: number },
+    write?: { before: string; after: string; truncated?: boolean },
   ): void {
     const item = items.find((it) => it.kind === 'tool' && it.id === id);
     if (item) {
       item.status = 'done';
       item.content = clipForUi(content);
       if (diff) item.diff = diff;
+      if (write) item.write = write;
       item.ms = ms;
       item.startedAt = undefined;
     }

@@ -248,6 +248,18 @@ Two commands start a search:
 - **`Spinney: Find in Conversation`** opens the find bar for the conversation of the current tab.
 - **`Spinney: Find in All Sessions`** opens the find bar for all conversations of this workspace. It also opens a picker. The picker lists the matches while you type, so you can jump to a match without the panel.
 
+### 3.8 The file dock of a card
+
+A card shows a file dock when it wrote a file. The dock is above the token line of the card. A card that wrote no file shows no dock. A card that only read files shows no dock.
+
+The dock is one line. The line shows the number of files that the card wrote, and the number of lines that the card added and removed. The added count is green, and it has a `+` before it. The removed count is red, and it has a `-` before it. Spinney does not show a count that is zero. The dock is folded.
+
+Click the line to show the files. The dock shows one row for each file. A row shows the number of lines that the card added and removed in that file, then the path of the file.
+
+Click the count of a file to show the change of that file inside the dock. The dock shows the change in the same viewer as a tool step, as the red and the green lines of a diff. Click the count again to hide the change.
+
+Click the path of a file to open that file in an editor tab.
+
 ## 4. Branches
 
 ### 4.1 Branch from a turn

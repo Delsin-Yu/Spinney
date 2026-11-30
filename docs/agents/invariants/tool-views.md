@@ -72,6 +72,13 @@
   the file is not known, so the gutters stay empty rather than invented. The collapsed chip
   still reads the `(+N -M)` sentence the tool already put in its result: the chip must exist
   before the row is opened, and `write_file` has no other source for it.
+- **A written file is a whole-file diff when the item carries both sides.** `DisplayItem.write`
+  holds the bytes the call replaced and the bytes it left, reported by the tool itself
+  (`ToolRunContext.onFileWritten`, capped by the host) — so a writer renders as a real diff,
+  and `write_file` stops being the one file change with no red in it. It is stored rather than
+  re-read because the next write to the same file destroys the `before`, and a repaint must
+  show what the live turn showed. `truncated` is the host saying it had to cut a side, and the
+  viewer says so instead of drawing half a change as the whole one.
 - **A thought is a step.** A reasoning row counts in its group's header (`updateStepsHead`
   counts `tool` **and** `thinking` rows) and lives **inside** the fold of the run it opens:
   `ensureThinkingRow` opens the group before the row is created, `tuckReasoningIntoRun` moves

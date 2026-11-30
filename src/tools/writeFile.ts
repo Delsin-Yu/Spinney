@@ -20,7 +20,7 @@ export const writeFileTool: AgentTool = {
       },
     },
   },
-  async execute(args, signal) {
+  async execute(args, signal, ctx) {
     ensureNotAborted(signal);
     const filePath = resolvePath(String(args.path ?? ''));
     const content = String(args.content ?? '');
@@ -44,6 +44,10 @@ export const writeFileTool: AgentTool = {
       finalContent = applyEol(toLf(content), detectEol(existing));
     }
     await fs.promises.writeFile(filePath, finalContent, 'utf8');
+    // Both sides of the change are already in hand (`before` was read for the line-ending
+    // decision), so the card can draw a real diff instead of only the new text — see
+    // `ToolRunContext.onFileWritten`.
+    ctx?.onFileWritten?.({ path: filePath, before, after: finalContent });
     const lines = toLf(finalContent).split('\n').length;
     return `Wrote ${filePath} (${lines} lines, ${label}).${lineDiffSuffix(lineDiff(before, finalContent))}`;
   },

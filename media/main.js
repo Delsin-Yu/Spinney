@@ -1822,6 +1822,7 @@
     workWrap: '.node-work-wrap',
     excerpt: '.node-excerpt',
     usage: '.node-usage',
+    files: '.node-files',
     loading: '.node-loading',
   };
 
@@ -2353,9 +2354,10 @@
       if (atBottom()) {
         if (!state.locked) {
           setLocked(true);
-          // The reader scrolled **to** the newest content: whatever was behind them has been
-          // read, and `onRead` is where that is acted on (the card folds the groups that
-          // nobody is holding, `settleStepsRead`).
+          // The reader scrolled **to** the newest content. `onRead` is only for a light that
+          // has something to do with it: the open reasoning row ends the hold that kept its
+          // steps group open (`releaseStepsHold`). The card's log passes none — nothing folds
+          // on scroll, in either direction (see the block above `setStepsFold`).
           if (onRead) onRead();
         }
       } else if (movedUp && state.locked) {
@@ -2388,8 +2390,8 @@
       unlock() { setLocked(false); },
       /**
        * The light's own switch. Engaging it here is the reader's move in both directions:
-       * clicking a dim dot says "take me to the newest content", which is as much a
-       * read-finished signal as scrolling there (`onRead`).
+       * clicking a dim dot says "take me to the newest content", which is the same signal as
+       * scrolling there — for a light that has one (`onRead`, the reasoning row's hold).
        */
       toggle() {
         const next = !state.locked;
@@ -2457,16 +2459,17 @@
   // direction rule above): it releases nothing but an upward move, and it re-engages only
   // at the bottom, so a card cannot unlock itself under its own stream.
   //
-  // The log is a card's only scroller, so it carries the only light a card has — except
-  // the open form of a thinking row, which is a 240px scroller of its own
-  // (`attachRowLock`, below). Both lights are positioned by measurement (`syncLockDot`), so
-  // the vertical offset is the stylesheet's and the horizontal one is the gutter's own.
-  function attachLock(container, host, locked, onRead) {
+  // The log carries the card's light. Two boxes scroll **inside** it and carry none of their
+  // own: an opened group's capped body (`.steps-capped`, where a run of many steps reads
+  // without growing the turn) and the open form of a thinking row (a 240px scroller of its
+  // own, `attachRowLock`, below). Both lights are positioned by measurement (`syncLockDot`),
+  // so the vertical offset is the stylesheet's and the horizontal one is the gutter's own.
+  function attachLock(container, host, locked) {
     const dot = el('div', 'scroll-lock-dot' + (locked === false ? '' : ' locked'));
     const ctrl = createScrollController(container, (isLocked) => {
       dot.classList.toggle('locked', isLocked);
       dot.title = isLocked ? LOCK_TITLE_ON : LOCK_TITLE_OFF;
-    }, locked, onRead);
+    }, locked);
     dot.title = ctrl.locked ? LOCK_TITLE_ON : LOCK_TITLE_OFF;
     dot.addEventListener('click', (ev) => {
       ev.stopPropagation();
@@ -2485,10 +2488,10 @@
   }
 
   /**
-   * Engage / release a card's one scroller (`.node-work`). The card has exactly one, so
-   * there is nothing else to walk: the tool rows scroll *with* it. The open form of a
-   * thinking row is the one row that scrolls inside itself, and it carries its own light
-   * (`attachRowLock`).
+   * Engage / release a card's log (`.node-work`). Nothing else on the card follows this
+   * light: the tool rows scroll *with* it. Two boxes scroll inside it and carry no card
+   * light — an opened group's capped body, and the open form of a thinking row, which has a
+   * light of its own (`attachRowLock`).
    */
   function setCardScrollLock(card, locked) {
     if (!card) return;
@@ -2828,11 +2831,22 @@
     updateStepsHead(group);
   }
 
-  /** Fold one steps group to its header, or open it. Each group has its own state. */
+  /**
+   * Fold one steps group to its header, or open it. Each group has its own state.
+   *
+   * A group that is **not** the run still taking rows is marked `steps-capped`: its opened
+   * body scrolls in its own box (320px) instead of growing the log, so a run of twenty-five
+   * steps cannot push the turn's answer off the card. The live run stays uncapped on purpose
+   * — its rows arrive into the body as they happen and the log's follow light is what keeps
+   * them on screen, which a second scroller would break. `newStepsGroup` sets
+   * `card._openGroup` before its first call here, so a run is never capped while it is live.
+   */
   function setStepsFold(group, folded) {
     if (!group) return;
+    const card = logCard();
     group._folded = !!folded;
     group.classList.toggle('steps-folded', group._folded);
+    group.classList.toggle('steps-capped', !(card && card._openGroup === group));
     const chev = group._head && group._head.querySelector('.chev');
     if (chev) chev.classList.toggle('open', !group._folded);
     // The rows' details follow the fold, in both directions (see `stripRowDetail`).
@@ -3039,19 +3053,16 @@
   }
 
   /**
-   * The reader is back at the newest content of a card's log — its light re-engaged, by
-   * scrolling there or by clicking the dim dot: what was behind them has been read, so every
-   * group that nobody is holding tucks itself away. The live run is left alone, and so is
-   * anything still in their hands.
+   * Why there is **no fold on scroll** any more.
+   *
+   * `settleStepsRead` used to fold every unheld group the moment the log's follow light
+   * re-engaged at the bottom, on the reading that "what is above has been read". Reaching the
+   * bottom is exactly where the newest group is, so the event fired while the reader was
+   * scrolling **into** a run, and the shrink moved everything under them in the same frame.
+   * A group now folds at the one moment the turn itself says a step is finished printing (a
+   * response ends its round: `foldStepsAbove`, and `settleSteps` when the turn ends), or when
+   * the reader clicks its header. Scrolling is a reading position, never a fold event.
    */
-  function settleStepsRead(card) {
-    if (!card) return;
-    for (const group of card._groups || []) {
-      if (group === card._openGroup) continue;
-      if (groupHoldsReader(group)) continue;
-      setStepsFold(group, true);
-    }
-  }
 
   /**
    * The turn is over: **every** group of the card tucks itself behind its own header — one
@@ -5955,8 +5966,26 @@
    * for that kind (an unknown tool, or a kind that is not built yet). The fallback is a
    * compatibility path, not the normal one.
    */
-  function buildToolViewer(kind, name, args, content, since) {
+  function buildToolViewer(kind, name, args, content, since, write) {
     const a = argsOf(args) || {};
+    // A file this call **wrote**, with both sides the tool itself reported (`DisplayItem.write`):
+    // a whole-file diff with line numbers, not the fragment its arguments happen to carry.
+    // This is the only way a `write_file` gets red and green at all — a full overwrite has no
+    // old side anywhere else — and it upgrades `replace_in_file` / `append_file` from a
+    // fragment to the file-level change they made.
+    if (write && (write.before !== undefined || write.after !== undefined)) {
+      const whole = diffRows(String(write.before || ''), String(write.after || ''));
+      return diffViewer({
+        path: a.path,
+        rows: whole.rows,
+        add: whole.add,
+        del: whole.del,
+        // Both sides are whole files, so every row has a number on each side.
+        numbers: true,
+        // A side the host had to cut: the diff says so instead of looking complete.
+        note: write.truncated ? tr('the change is too large to keep whole, so the diff is cut') : '',
+      });
+    }
     if (kind === 'image') return imageViewer(a, content, since);
     if (kind === 'diff') {
       const clipped = /…\[truncated \d+ chars for UI\]/.test(String(args || ''));
@@ -6020,7 +6049,10 @@
   function paintToolDetail(detail, opts) {
     if (!detail) return;
     const name = opts.name || '';
-    const kind = TOOL_KIND[name] || '';
+    // A call that reported both sides of its write reads as a **diff** whatever its tool's
+    // kind is: `write_file` has no old side in its arguments, so its own kind is a code
+    // surface, and this pair is the only thing that can draw the change.
+    const kind = opts.write ? 'diff' : TOOL_KIND[name] || '';
     detail.textContent = '';
     // A viewer that names the file / shows the command / lists the directory already
     // says what the arguments were; only a kind that does not (a search, a spawn, a
@@ -6032,7 +6064,7 @@
       if (line) detail.appendChild(el('div', 'tool-args-line', line));
     }
     detail.classList.toggle('has-viewer', !!opts.content && !!kind);
-    if (opts.content) detail.appendChild(buildToolViewer(kind, name, opts.args, opts.content, opts.since));
+    if (opts.content) detail.appendChild(buildToolViewer(kind, name, opts.args, opts.content, opts.since, opts.write));
     if (opts.error) detail.appendChild(el('div', 'tool-error', opts.error));
     detail._paint = () => {
       for (const child of detail.children || []) {
@@ -6080,6 +6112,9 @@
       content: opts.content,
       error: opts.error,
       usage: opts.usage,
+      // Both sides of the file this call wrote, from the host (see `DisplayItem.write`):
+      // they are what makes a `write_file` row a real diff instead of only its new text.
+      write: opts.write,
       // The call's own end, when both halves are known: an image row compares the file's
       // mtime against it to say whether the pixels below are still the ones it was sent.
       since: opts.start != null && opts.ms != null ? opts.start + opts.ms : null,
@@ -6293,7 +6328,7 @@
    * over a call that has already answered. The row is *not* opened by this: a finished
    * step is one line, and the result is one click away.
    */
-  function updateTool(id, content, ms, diff) {
+  function updateTool(id, content, ms, diff, write) {
     if (!messagesEl) return;
     const node = toolNodeById(messagesEl, id);
     if (!node) return;
@@ -6315,6 +6350,7 @@
         name: node._name,
         args: node._args,
         content,
+        write,
         since: node._start != null && ms != null ? node._start + ms : null,
       };
       node._detailStripped = false;
@@ -6553,11 +6589,10 @@ function addBackgroundNotice(item) {
    * the node's own containers while its items are painted (a repaint of one node is
    * not allowed to append into another node's transcript).
    *
-   * `virtual` is the caller's "this node is finished" answer (a running node's items
-   * are appended in place as they arrive, and the streaming path reads the
-   * container's last child back to continue it, so it must never be re-rendered from a
-   * slice): a finished node with more than `VIRTUAL_ITEM_THRESHOLD` items renders the
-   * window around its newest content instead of the whole log.
+   * `virtual` is the caller's "this node is finished" answer: a finished card's groups
+   * keep their bodies lazy (built by the click that opens them) and a running node's items
+   * are appended in place as they arrive, never re-rendered from a slice, because the
+   * streaming path reads the container's last child back to continue it.
    */
   function renderNodeItems(card, items, virtual) {
     const workEl = cardPart(card, 'work');
@@ -6595,8 +6630,6 @@ function addBackgroundNotice(item) {
     card._openGroup = null;
     card._groups = [];
     openSteps = null;
-    // A window belongs to the list it was painted from; a full render replaces it.
-    workEl._virt = null;
     const prevMsg = messagesEl;
     const prevPrompt = promptEl;
     messagesEl = workEl;
@@ -6613,41 +6646,31 @@ function addBackgroundNotice(item) {
       }
       work.push(item);
     }
-    if (virtual && !work.some((item) => item.kind === 'tool') && work.length > VIRTUAL_ITEM_THRESHOLD) {
-      if (!workEl._virtScroll) {
-        const container = workEl;
-        workEl._virtScroll = () => onItemsWindowScroll(container);
-        workEl.addEventListener('scroll', workEl._virtScroll);
-      }
-      paintItemsWindow(workEl, {
-        items: work,
-        promptEl: askEl,
-        // A finished card opens at its newest content (`_needsBottomScroll`), so the
-        // first window is the *tail* of the log; scrolling up extends it.
-        start: Math.max(0, work.length - VIRTUAL_WINDOW),
-        end: work.length,
-        px: VIRTUAL_ITEM_PX,
-        painted: [],
-        top: null,
-        bottom: null,
-        raf: null,
-      });
-    } else {
-      const hasSteps = work.some((item) => item.kind === 'tool');
-      // A finished card splits its items with the same rule the live path uses — one
-      // group per contiguous run of tool rows, the text always in the flow — but it
-      // leaves each group's **body** lazy (`paintStepsBody`), because a folded log is
-      // not read. A card still streaming is never re-rendered from a slice: the live
-      // path appends into it and opens each group as its tool rows arrive.
-      const lazyGroups = hasSteps && !!virtual && !runningNodes.has(card.dataset ? card.dataset.id : '');
-      for (const item of work) {
-        if (lazyGroups) paintFinishedItem(item);
-        else renderItemInto(item);
-      }
-      // The render is over: nothing is open any more, so the next routed append (a
-      // notice, a continued turn) starts in the flow.
-      closeStepsGroup();
+    const hasSteps = work.some((item) => item.kind === 'tool');
+    // A finished card splits its items with the same rule the live path uses — one
+    // group per contiguous run of tool rows, the text always in the flow — but it
+    // leaves each group's **body** lazy (`paintStepsBody`), because a folded log is
+    // not read. A card still streaming is never re-rendered from a slice: the live
+    // path appends into it and opens each group as its tool rows arrive.
+    //
+    // Every row a card holds is a **real row**: there is no window over this flow. A
+    // window replaced runs of items with a spacer whose height was estimated, then
+    // remembered, then corrected from what it measured — so a card re-flowed its own
+    // text while the reader was scrolling it, and the answer moved under the pointer.
+    // A card is exactly the place where a stable reading position matters, so the
+    // window is gone. Virtualisation lives **between** cards (`cvObserver` skips a card
+    // far off screen, `virtUnloadObserver` hands a far card's items back), where nothing
+    // in view moves. What bounds a long turn here is the fold: a group's body is built
+    // by the click that opens it, and a folded group's details go back to the garbage
+    // collector (`stripStepsBody`).
+    const lazyGroups = hasSteps && !!virtual && !runningNodes.has(card.dataset ? card.dataset.id : '');
+    for (const item of work) {
+      if (lazyGroups) paintFinishedItem(item);
+      else renderItemInto(item);
     }
+    // The render is over: nothing is open any more, so the next routed append (a
+    // notice, a continued turn) starts in the flow.
+    closeStepsGroup();
     messagesEl = prevMsg;
     promptEl = prevPrompt;
     // The flow's own open group belongs to the card this container belongs to.
@@ -6672,7 +6695,7 @@ function addBackgroundNotice(item) {
 
   // ---- How the card's body is laid out -----------------------------------------
   // The card is a flex column: the head, the pinned ask, then the body, whose one
-  // flexible child is the log (`.node-work`, the card's only scroller). A long turn
+  // flexible child is the log (`.node-work`, the box the whole turn scrolls in). A long turn
   // therefore scrolls *inside* the log and the card's own height stays within its cap
   // (`--node-max-h`, or the size the user dragged) — which is the whole reason no
   // zone has to be measured, pinned or settled any more: there is nothing competing
@@ -6696,136 +6719,6 @@ function addBackgroundNotice(item) {
       (composer ? composer.offsetHeight || 0 : 0) +
       2 // the card's own top and bottom border
     );
-  }
-
-  // ---- Long transcripts: render the window the user is looking at --------------
-  // A finished node with a long transcript used to render every one of its items in
-  // one go — 150 items of markdown, tool cards and answers for a single sub-agent
-  // card, every one of them built again on a cold repaint (2692 DOM nodes
-  // measured). Past `VIRTUAL_ITEM_THRESHOLD` items a *finished* node renders only a
-  // window: the items near the scroll position are real, the items above/below it
-  // are a spacer element whose height stands in for them, and scrolling the
-  // container extends the window one page at a time (rAF-throttled).
-  //
-  // A node that is still `running` is never windowed: its transcript is filled
-  // incrementally as deltas arrive (`appendAssistant` writes into the live
-  // container and reads its last child back to continue), so re-rendering it from
-  // a slice would break the stream.
-  const VIRTUAL_ITEM_THRESHOLD = 60; // items above which a finished node windows
-  const VIRTUAL_WINDOW = 24; // items rendered at once
-  const VIRTUAL_ITEM_PX = 72; // estimated height of one unrendered item
-  const VIRTUAL_EXTEND_PX = 320; // extend when the viewport is this near an edge
-
-  /**
-   * A spacer standing in for `count` unrendered items above or below the window.
-   * The size is inline because `.node-work` is a flex column: a spacer has no
-   * content of its own and would otherwise shrink away to nothing.
-   */
-  function itemsSpacer(where, count, px) {
-    const gap = el('div', 'node-items-spacer ' + where);
-    gap.style.flex = '0 0 auto';
-    gap.style.height = count * px + 'px';
-    gap.dataset.items = String(count);
-    return gap;
-  }
-
-  /**
-   * Paint `state.start … state.end` of a long transcript into `container`: those
-   * items are real DOM, everything outside the window is a spacer whose height
-   * stands in for it, so the scrollbar still describes the whole transcript.
-   *
-   * Anything appended to the container *after* the window — a continued turn
-   * streams into this very `.node-work` — is kept and put back at the end: a
-   * scroll must never throw away the answer that is arriving right now.
-   */
-  function paintItemsWindow(container, state) {
-    // Set before the first render: a scroll during the paint must find the state.
-    container._virt = state;
-    const items = state.items;
-    const children = Array.prototype.slice.call(container.children);
-    const keep = [];
-    for (const child of children) {
-      if (state.painted.indexOf(child) < 0 && child !== state.top && child !== state.bottom) keep.push(child);
-    }
-    for (const child of keep) container.removeChild(child);
-    const above = state.start;
-    const below = items.length - state.end;
-    const prevMsg = messagesEl;
-    const prevPrompt = promptEl;
-    const prevOpen = openSteps;
-    // A page of finished history is not the live turn: nothing here may pan the tree.
-    suppressFollow = true;
-    messagesEl = container;
-    promptEl = state.promptEl;
-    openSteps = null;
-    state.top = null;
-    state.bottom = null;
-    try {
-      container.innerHTML = '';
-      if (above > 0) {
-        state.top = itemsSpacer('above', above, state.px);
-        container.appendChild(state.top);
-      }
-      for (let i = state.start; i < state.end; i++) renderItemInto(items[i]);
-      if (below > 0) {
-        state.bottom = itemsSpacer('below', below, state.px);
-        container.appendChild(state.bottom);
-      }
-      for (const child of keep) container.appendChild(child);
-    } finally {
-      suppressFollow = false;
-      openSteps = prevOpen;
-      messagesEl = prevMsg;
-      promptEl = prevPrompt;
-    }
-    state.painted = Array.prototype.slice.call(container.children);
-    // Refine the estimate from what the window actually measures: a page of long
-    // tool results is far taller than one of one-line answers, and the spacers are
-    // what keeps the scrollbar honest at this size.
-    let height = 0;
-    let count = 0;
-    for (const child of state.painted) {
-      if (child === state.top || child === state.bottom) continue;
-      const h = child.offsetHeight || 0;
-      if (h > 0) {
-        height += h;
-        count++;
-      }
-    }
-    if (count > 0 && height / count > 4) state.px = height / count;
-    if (state.top) state.top.style.height = above * state.px + 'px';
-    if (state.bottom) state.bottom.style.height = below * state.px + 'px';
-  }
-
-  /** rAF-throttled `scroll`: at most one window extension per frame. */
-  function onItemsWindowScroll(container) {
-    const state = container._virt;
-    if (!state || state.raf != null) return;
-    state.raf = requestAnimationFrame(() => {
-      state.raf = null;
-      if (container._virt === state) extendItemsWindow(container, state);
-    });
-  }
-
-  /**
-   * Extend the window towards the end the user reached, and keep the scroll position
-   * on the text they are reading: the window that grew above the viewport added
-   * exactly that much to the scroll height, and the window that grew below it added
-   * nothing above — the same correction, read off the container itself, covers both.
-   * (It used to be applied to the upward direction only.)
-   */
-  function extendItemsWindow(container, state) {
-    const atTop = state.start > 0 && container.scrollTop <= VIRTUAL_EXTEND_PX;
-    const atBottom =
-      state.end < state.items.length &&
-      container.scrollTop + container.clientHeight >= container.scrollHeight - VIRTUAL_EXTEND_PX;
-    if (!atTop && !atBottom) return;
-    const heightBefore = container.scrollHeight;
-    const topBefore = container.scrollTop;
-    if (atTop) state.start = Math.max(0, state.start - VIRTUAL_WINDOW);
-    if (atBottom) state.end = Math.min(state.items.length, state.end + VIRTUAL_WINDOW);
-    paintItemsWindow(container, state);
-    container.scrollTop = Math.max(0, topBefore + (container.scrollHeight - heightBefore));
   }
 
   /**
@@ -6874,6 +6767,9 @@ function addBackgroundNotice(item) {
         // The line diff the host read out of the call's own result: the chip a repaint
         // draws is the one the live turn drew.
         diff: item.diff,
+        // Both sides of a write, stored by the host when the call ended: a repaint draws
+        // the same file diff the live turn did, even after the file has moved on.
+        write: item.write,
         // A done call still remembers when it ended, so an image row can say whether the
         // file was rewritten after it (the chip reads `start` only while running).
         since: !running && item.ms != null && item.startedAt != null ? item.startedAt + item.ms : null,
@@ -7554,6 +7450,293 @@ function addBackgroundNotice(item) {
     setCardUsage(card, undefined);
   }
 
+  /** How many file rows an opened dock lists before the `+N more` line folds the rest away. */
+  const FILE_ROWS_MAX = 6;
+
+  /**
+   * The `card._fileCalls` entry of a path whose calls have been **asked for** and have not
+   * arrived yet: `loadFileChanges` is posted once per path per card (a second click on a
+   * row's chip must not post a second request), and the entry is the one place that fact can
+   * live — the host's answer replaces it with the array it answered with, which is why
+   * `Array.isArray` is the "already in hand" test.
+   */
+  const FILE_CALLS_PENDING = { pending: true };
+
+  /**
+   * The card's **file dock**: one folded line naming the files this card's own tool calls
+   * **wrote**, pinned between the log and the token bar. It is docked for the same reason the
+   * usage bar is: an index that scrolls away with the log it indexes is not an index.
+   *
+   * It is **one line at rest** — `Edited 4 files  +56 -228` — because the usual question is
+   * answered at a glance, and the rows are the detail. A read is not listed at all: it changes
+   * nothing, so there is no change to open and nothing to act on.
+   *
+   * The list is the host's (`meta.files`, read out of the calls' own unclipped arguments), so
+   * a render, a reload and a mid-turn `cardFiles` all draw the same rows. What the host does
+   * *not* ship is the change behind a row: that is asked for once per path
+   * (`loadFileChanges`) and kept in the two per-card caches — `card._fileOpen` is which rows
+   * the reader opened (a repaint keeps them open) and `card._fileCalls` is the answer already
+   * in hand (`FILE_CALLS_PENDING` while it is on its way).
+   */
+  function syncCardFiles(card, meta) {
+    if (!card) return;
+    const box = cardPart(card, 'files');
+    if (!box) return;
+    const rows = meta && Array.isArray(meta.files) ? meta.files : [];
+    // Every describe of the node carries the **whole** list (`tree`, `path` and the
+    // mid-turn `cardFiles` alike), so the box keeps no list state of its own but this one.
+    box._rows = rows;
+    // The card's own padding rules read this: a docked line is the only thing under the log,
+    // so the strip reserved for the follow light can be tighter than an empty card's.
+    card.classList.toggle('has-files', rows.length > 0);
+    if (rows.length === 0) {
+      while (box.children && box.children.length > 0) box.removeChild(box.children[0]);
+      box.textContent = '';
+      box.classList.add('hidden');
+      return;
+    }
+    box.classList.remove('hidden');
+    paintCardFiles(card, box);
+  }
+
+  /**
+   * Rebuild the dock's line, and its rows when it is open. Rebuilt rather than patched: the
+   * line's file count and totals, how many rows fit and whether the "more" line exists are
+   * all decided by the list, and the list is at most a handful of rows.
+   *
+   * The line is a fold control (`card._filesOpen`, remembered for the card's whole life) —
+   * folded at rest, so the dock costs one line until the reader asks for the files.
+   */
+  function paintCardFiles(card, box) {
+    if (!card || !box) return;
+    const rows = box._rows || [];
+    while (box.children && box.children.length > 0) box.removeChild(box.children[0]);
+    box.textContent = '';
+    let add = 0;
+    let del = 0;
+    for (const file of rows) {
+      add += Number(file.add) || 0;
+      del += Number(file.del) || 0;
+    }
+    const open = !!card._filesOpen;
+    // The whole summary, on one line: how many **files** (not calls) and the turn's own
+    // added/removed lines, in the chip a tool row wears (`syncDiff`).
+    const head = el('div', 'files-head jump');
+    head.appendChild(el('span', 'chev' + (open ? ' open' : ''), '▶'));
+    head.appendChild(
+      el('span', 'files-label', rows.length === 1 ? tr('Edited 1 file') : tr('Edited {0} files', rows.length)),
+    );
+    syncDiff(head, { add, del });
+    head.addEventListener('click', () => {
+      card._filesOpen = !card._filesOpen;
+      paintCardFiles(card, box);
+    });
+    box.appendChild(head);
+    if (!open) return;
+    // The reader asked for every row once (`card._filesAll`), so the whole card's life
+    // remembers it: a repaint must not fold the list away under them again.
+    const shown = card._filesAll ? rows.length : Math.min(rows.length, FILE_ROWS_MAX);
+    for (let i = 0; i < shown; i++) box.appendChild(fileRow(card, rows[i]));
+    if (shown < rows.length) {
+      const more = el('div', 'files-more jump', tr('+{0} more', rows.length - shown));
+      more.addEventListener('click', () => {
+        card._filesAll = true;
+        paintCardFiles(card, box);
+      });
+      box.appendChild(more);
+    }
+  }
+
+  /**
+   * One row of the dock: the file's own `+N -M` chip and its fitted path, above the row's own
+   * detail — the change, painted only once the reader opens it. The chip is the click that
+   * opens it (it is the only thing left of the path), and the path opens the file.
+   */
+  function fileRow(card, file) {
+    if (!card || !file) return el('div', 'file-row');
+    const path = String(file.path || '');
+    const row = el('div', 'file-row');
+    row.dataset.path = path;
+    const main = el('div', 'file-main');
+    // The same `+N -M` chip a tool row wears, from the same builder and the same numbers
+    // (a side that is zero is not drawn at all), so the dock and the log read alike.
+    const chipEl = el('span', 'file-chip jump');
+    syncDiff(chipEl, { add: file.add, del: file.del });
+    main.appendChild(chipEl);
+    row.appendChild(main);
+    // The path is fitted from the end (the file name stays whole) against the row's own
+    // width, and the **whole** path stays on the element as its `title`.
+    const pathEl = el('span', 'file-path path-fit jump');
+    main.appendChild(pathEl);
+    registerPathFit(pathEl, path, main, { mono: false, spare: LABEL_GAP });
+    // A click opens the file the host knows how to resolve: the webview never resolves a
+    // path itself, it posts the full one and the host decides what it means.
+    pathEl.addEventListener('click', () => {
+      if (path) vscode.postMessage({ type: 'openFile', path });
+    });
+    chipEl.addEventListener('click', () => {
+      const open = !(card._fileOpen && card._fileOpen[path]);
+      if (open) card._fileOpen[path] = true;
+      else delete card._fileOpen[path];
+      setFileRowOpen(card, row, path, open);
+    });
+    // A row the reader had open comes back open, and repaints from the calls already in
+    // hand: a repaint must neither fold the row under them nor ask the host again.
+    if (card._fileOpen && card._fileOpen[path]) setFileRowOpen(card, row, path, true);
+    return row;
+  }
+
+  /**
+   * Open or close one row's change in the dock. The detail is created the **first** time the
+   * row is opened, so a dock of six closed rows is six lines and not six empty scrollers, and
+   * it is `hidden` rather than removed once it exists: a closed row keeps what it painted —
+   * one click away, and reopening costs nothing. The calls come from `card._fileCalls` when
+   * the host has already answered; otherwise they are asked for **once** and the detail waits
+   * with its head only.
+   */
+  function setFileRowOpen(card, row, path, open) {
+    if (!card || !row) return;
+    row._open = !!open;
+    let detail = byClass(row, 'file-detail');
+    if (!row._open) {
+      if (detail) detail.classList.add('hidden');
+      return;
+    }
+    if (!detail) {
+      detail = el('div', 'file-detail hidden');
+      row.appendChild(detail);
+    }
+    detail.classList.remove('hidden');
+    const cached = card._fileCalls ? card._fileCalls[path] : null;
+    if (Array.isArray(cached)) {
+      paintFileDetail(detail, cached);
+      return;
+    }
+    paintFileDetail(detail, null);
+    // Asked for already (`FILE_CALLS_PENDING`): a second click on the marks must not post a
+    // second request, and the answer paints the row whenever it lands (`applyFileChanges`).
+    if (cached) return;
+    if (!card._fileCalls) card._fileCalls = Object.create(null);
+    card._fileCalls[path] = FILE_CALLS_PENDING;
+    const id = card.dataset ? card.dataset.id : '';
+    // One request field, the same `id` every other load asks with (`loadNodeItems`): the
+    // answer comes back as `fileChanges` and names the card `nodeId`, which is the field the
+    // two pushed lists use (`cardFiles` and the `files` row of a `tree` / `path`).
+    if (id) vscode.postMessage({ type: 'loadFileChanges', id, path });
+  }
+
+  /**
+   * The net change one card made to one file, out of the calls that wrote it.
+   *
+   * A row is a **file**, not a call: three edits of the same file are one change to it. The
+   * merge is `before` of the first call that reported one, `after` of the last — the
+   * intermediate states were never a state the card left behind, so they are not a diff
+   * anybody wants to read. `truncated` survives if either end was cut.
+   *
+   * `null` when **no** call carries a pair (an item stored before the host recorded one, or a
+   * writer that did not report): the caller then falls back to the per-call blocks, which is
+   * the only thing those items can support.
+   */
+  function mergedWrite(list) {
+    let first = null;
+    let last = null;
+    for (const it of list) {
+      if (!it || !it.write) continue;
+      if (first === null) first = it;
+      last = it;
+    }
+    if (!first || !last) return null;
+    const pair = {
+      before: String(first.write.before || ''),
+      after: String(last.write.after || ''),
+    };
+    if (first.write.truncated || last.write.truncated) pair.truncated = true;
+    return {
+      // The viewer takes the last call's own arguments and sentence: its path is the row's,
+      // and its result line is the freshest account of what the file is now.
+      name: last.name,
+      args: last.args,
+      content: last.content,
+      write: pair,
+    };
+  }
+
+  /**
+   * Paint one row's change: the **same** viewer a tool row builds (`paintToolDetail`) — one
+   * builder, so the dock and the log cannot disagree about a call.
+   *
+   * One file is one change: the calls are merged when every side is known (`mergedWrite`), so
+   * a file written three times opens into the net diff rather than three stacked diffs. A path
+   * whose calls carry no pair falls back to one block per call, which is what old items have.
+   * `null` means the answer is still on its way, an empty array that the host had none, and
+   * each of those is one line rather than an empty box.
+   */
+  function paintFileDetail(detail, calls) {
+    if (!detail) return;
+    const list = Array.isArray(calls) ? calls : null;
+    detail.textContent = '';
+    if (!list) {
+      // Asked for, not answered yet (`setFileRowOpen`). No call is known, so the head can
+      // say no verb — only that the change is being fetched.
+      detail.appendChild(el('div', 'file-change-head', tr('Loading…')));
+    } else if (list.length === 0) {
+      // The host had nothing for this path: saying so beats a box that silently stays empty.
+      detail.appendChild(el('div', 'file-change-head', tr('the change could not be loaded')));
+    } else {
+      const merged = mergedWrite(list);
+      const blocks = merged
+        ? [{ name: merged.name, args: merged.args, content: merged.content, write: merged.write }]
+        : list;
+      for (const it of blocks) {
+        // No per-call head: the row above already says which file this is and what the card
+        // did to it (`+N -M`), and the viewer's own head repeats the path. A verb line here
+        // was the same three facts a third time.
+        const change = el('div', 'file-change');
+        const viewer = el('div', 'tool-detail');
+        paintToolDetail(viewer, {
+          name: it.name,
+          args: it.args,
+          content: it.content,
+          error: it.error,
+          write: it.write,
+          // Both halves of the call's own clock are needed to place the run in time (an
+          // image viewer compares the file's mtime against it, see `addTool`).
+          since: it.startedAt != null && it.ms != null ? it.startedAt + it.ms : null,
+        });
+        change.appendChild(viewer);
+        detail.appendChild(change);
+      }
+    }
+    // The two things opening a tool row's detail does (`setToolOpen`): a folded detail has
+    // no width for its paths, and a virtualised viewer paints from a height that only
+    // exists once it is on screen — which is now.
+    refitPathsIn(detail);
+    const paint = () => {
+      for (const change of detail.children || []) {
+        for (const child of change.children || []) {
+          if (child._paint) child._paint();
+        }
+      }
+    };
+    detail._paint = paint;
+    paint();
+    // A row rebuilt into the dock is painted **before** it is in the document, so a
+    // virtualised viewer inside it measures nothing on that pass. One frame later the box is
+    // real and the viewer is asked again — the same repair `restoreRowDetail` makes for a
+    // group that was folded while it painted. The closure identity is the guard, so a second
+    // paint that landed in between is the one that counts.
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        try {
+          if (detail._paint !== paint) return;
+          paint();
+        } catch (err) {
+          /* a viewer that cannot measure is still readable */
+        }
+      });
+    }
+  }
+
   function pathIdsFromTree(nodes, activeId) {
     const out = [];
     const seen = new Set();
@@ -7615,6 +7798,7 @@ function addBackgroundNotice(item) {
     syncHandoffCard(card, meta);
     syncCacheColor(card, meta);
     syncUsageBar(card, meta);
+    syncCardFiles(card, meta);
     syncAgentBadge(card, meta);
 
     // The pinned user ask (sticky at the top of an expanded card).
@@ -7622,7 +7806,7 @@ function addBackgroundNotice(item) {
     card.appendChild(ask);
 
     const body = el('div', 'node-body');
-    // The work log: **the card's one scroller**, and the whole of the turn inside it —
+    // The work log: **the box the turn scrolls in**, and the whole of the turn inside it —
     // the thinking rows, the tool rows, the notices, the `HARNESS` blocks and the
     // final markdown answer, in the order they happened. Its wrapper (not the scroller
     // itself) carries the `hidden` class an empty log wears and hosts the green
@@ -7645,6 +7829,17 @@ function addBackgroundNotice(item) {
     // sight with the log. It carries `.usage-line` for the type and the colour dot, and keeps
     // its own name because it is placed differently from the footnotes it grew out of.
     const usageBar = el('div', 'usage-line node-usage hidden');
+    // The **file dock** (see `syncCardFiles`): one folded line naming the files this card's
+    // own tool calls wrote. It is pinned here, between the log and the token bar, for the very
+    // reason the usage bar is — an index that scrolls away with the log it indexes is not an
+    // index. It is created with the card and never rebuilt; a repaint only rewrites its line
+    // and rows, which is why the three bits of per-card state are made now, with the element:
+    // `_filesOpen` is whether the reader unfolded it, `_fileOpen` is which rows they opened
+    // (path -> true) and `_fileCalls` is the calls the host has already answered with for a
+    // path (path -> `DisplayItem[]`, or `FILE_CALLS_PENDING` while a `loadFileChanges` is out).
+    const filesEl = el('div', 'node-files hidden');
+    card._fileOpen = Object.create(null);
+    card._fileCalls = Object.create(null);
     // The "its content is on its way" strip (see `setCardLoading`): the one place a
     // card says it is waiting rather than done. It is created with the card and never
     // rebuilt, its label is the one user-visible string this adds, and the CSS shows it
@@ -7653,15 +7848,18 @@ function addBackgroundNotice(item) {
     // The same per-character wave a running step's verb uses (see `.node-loading .w` in
     // the stylesheet): the wait reads as work in progress rather than as a dead screen.
     setVerbText(loading, tr('Loading…'));
-    // Order matters: loading, log, the docked bar, the collapsed preview — the preview is
-    // what a collapsed card shows *instead* of the log and the bar.
+    // Order matters: loading, log, the file dock, the docked bar, the collapsed preview —
+    // the preview is what a collapsed card shows *instead* of the log and the dock.
     body.appendChild(loading);
     body.appendChild(workWrap);
+    body.appendChild(filesEl);
     body.appendChild(usageBar);
     body.appendChild(excerpt);
     card.appendChild(body);
-    // The bar is written from the node's own last usage, the same number the host ships.
+    // The bar is written from the node's own last usage, the same number the host ships,
+    // and the dock from the node's own file list.
     syncUsageBar(card, meta);
+    syncCardFiles(card, meta);
 
     // Drag handle to resize the card (bottom-right).
     const handle = el('div', 'node-resize');
@@ -7681,12 +7879,14 @@ function addBackgroundNotice(item) {
       workWrap,
       excerpt,
       usage: usageBar,
+      files: filesEl,
       loading,
     });
 
     // The log's scroll + green lock dot. A live turn follows its own output (locked); a
-    // finished node starts unlocked so it scrolls freely.
-    card._itemScroll = attachLock(work, workWrap, meta.status === 'running', () => settleStepsRead(cardOfLog(work)));
+    // finished node starts unlocked so it scrolls freely. Following is a reading position
+    // only: nothing folds when the light re-engages at the bottom (`see the block above`).
+    card._itemScroll = attachLock(work, workWrap, meta.status === 'running');
 
     // The log remembers where its reader is (`rememberScroll`): a repaint or a window
     // extension puts them back — see the memory block at the top.
@@ -9077,6 +9277,7 @@ function addBackgroundNotice(item) {
       syncHandoffCard(card, treeNodes[msg.id]);
       syncCacheColor(card, treeNodes[msg.id]);
       syncUsageBar(card, treeNodes[msg.id]);
+      syncCardFiles(card, treeNodes[msg.id]);
       syncContinueButton(card, treeNodes[msg.id] || { id: msg.id, status: msg.status, children: [] });
     }
     // The pencil on the ask is offered by the render (`syncAskEdit`), and nothing a `node`
@@ -9091,6 +9292,50 @@ function addBackgroundNotice(item) {
     // request disables Send and offers the new-epoch entry), and it can arrive *after*
     // the tree was drawn — exactly how a turn dies on a context-length error.
     updateComposerButtons();
+  }
+
+  /**
+   * The host's `cardFiles`: the files this card's own calls have read or written, re-sent
+   * mid-turn (a `tree` / `path` carries the same list). It **replaces** the list rather
+   * than merging with it, because the host builds it from the node's whole item list: its
+   * answer is complete, and a file that a re-description drops must leave the dock with it.
+   * A node the tree no longer has is ignored, never thrown — a webview callback that throws
+   * is silent in the real UI.
+   */
+  function applyCardFiles(msg) {
+    const id = msg && msg.nodeId;
+    const node = id ? treeNodes[id] : null;
+    if (!node) return;
+    node.files = Array.isArray(msg.files) ? msg.files : [];
+    syncCardFiles(nodeEls[id], node);
+  }
+
+  /**
+   * The host's answer to `loadFileChanges`: the calls that touched one path of one card, in
+   * the shape a tool row renders (`args` / `content` / `diff`, clipped by the host's one
+   * clipper). The answer is kept even while the row is closed — the reader asked for it, and
+   * reopening the marks must not ask again — and a row that is open right now is the one
+   * thing to repaint, in place.
+   */
+  function applyFileChanges(msg) {
+    const id = msg && msg.nodeId;
+    const card = id ? nodeEls[id] : null;
+    if (!card) return;
+    const path = String((msg && msg.path) || '');
+    const calls = Array.isArray(msg && msg.calls) ? msg.calls : [];
+    if (!card._fileCalls) card._fileCalls = Object.create(null);
+    card._fileCalls[path] = calls;
+    if (!card._fileOpen || !card._fileOpen[path]) return;
+    // The open row is the only row that can be waiting for this: the dock lists at most
+    // `FILE_ROWS_MAX` files, so the row may legitimately not be drawn at all (the reader
+    // opened it, then a repaint folded the list) — the cache above is what reopens it.
+    const box = cardPart(card, 'files');
+    for (const row of (box && box.children) || []) {
+      if (!row.dataset || row.dataset.path !== path) continue;
+      const detail = byClass(row, 'file-detail');
+      if (detail) paintFileDetail(detail, calls);
+      return;
+    }
   }
 
   /**
@@ -9872,6 +10117,7 @@ function relayout() {
         syncHandoffCard(card, n);
         syncCacheColor(card, n);
         syncUsageBar(card, n);
+        syncCardFiles(card, n);
         syncAgentBadge(card, n);
       }
     }
@@ -10747,11 +10993,12 @@ function relayout() {
   }
 
   // The zones that own their own native scrolling, shared by the wheel delegate below
-  // and the touch layer after it: `.node-work` (the card's one scroller, which holds
-  // every row of the turn) / `.node-ask` (the pinned ask) / `.tool-detail` (an expanded
-  // step's own box, so a long result does not become the card's scroll position), and
-  // the composer, which lives inside a card and owns its own wheel.
-  const NATIVE_SCROLL_ZONES = '.node-work, .node-ask, .tool-detail, #composer';
+  // and the touch layer after it: `.node-work` (the card's log, which holds every row of
+  // the turn) / `.steps-body` (an opened group's own capped box, so reading twenty-five
+  // steps does not scroll the turn) / `.node-ask` (the pinned ask) / `.tool-detail` (an
+  // expanded step's own box, so a long result does not become the card's scroll position),
+  // and the composer, which lives inside a card and owns its own wheel.
+  const NATIVE_SCROLL_ZONES = '.node-work, .steps-body, .node-ask, .tool-detail, #composer';
 
   treeWrap.addEventListener('wheel', (e) => {
     // Never zoom/scroll while a pan or resize gesture is in progress — an
@@ -13109,6 +13356,15 @@ function relayout() {
       case 'nodeUpdate':
         applyNodeUpdate(msg);
         break;
+      case 'cardFiles':
+        // The card's file dock, re-sent mid-turn: the files its own calls have touched so
+        // far (`meta.files` on a `tree` / `path` carries the same list).
+        applyCardFiles(msg);
+        break;
+      case 'fileChanges':
+        // The answer to `loadFileChanges`: one path's calls, for the docked viewer.
+        applyFileChanges(msg);
+        break;
       case 'agentItems':
       case 'nodeItems':
         // The host's answer to `loadAgentItems` / `loadNodeItems`: one node's items,
@@ -13299,7 +13555,7 @@ function relayout() {
         return;
       }
       case 'toolEnd':
-        routeTo(msg.nodeId, () => updateTool(msg.id, msg.content, msg.ms, msg.diff), 'toolEnd');
+        routeTo(msg.nodeId, () => updateTool(msg.id, msg.content, msg.ms, msg.diff, msg.write), 'toolEnd');
         break;
       case 'noAnswerText':
         // The round wrote nothing but its reasoning: the host's item now carries

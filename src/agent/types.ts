@@ -320,8 +320,39 @@ export function withToolTitleLanguage(
   });
 }
 
+/**
+ * One file a tool **wrote**, with both sides of the change.
+ *
+ * It is reported by the tool itself, at the moment it has the two strings in hand and the
+ * bytes are already on disk — never re-read by the host: a re-read races the next writer, and
+ * a reader that arrives after the next call has already lost the side this was the point of.
+ */
+export interface FileWriteEvent {
+  /** The absolute path the tool resolved and wrote. */
+  path: string;
+  /** What the file held before the write; `''` for a file that did not exist. */
+  before: string;
+  /** What the tool left on disk. */
+  after: string;
+}
+
+/**
+ * The context a tool body is given: today, the one way to say "I wrote this file".
+ *
+ * It is optional in every direction — a registry with no sink passes nothing, and a tool
+ * that never writes ignores it — so a tool stays a plain function of its arguments for
+ * everything else.
+ */
+export interface ToolRunContext {
+  /**
+   * Report a completed write. Called **after** the bytes are on disk, by the three writers
+   * only, so a call that failed (or refused its arguments) records nothing.
+   */
+  onFileWritten?(change: FileWriteEvent): void;
+}
+
 /** A tool that the agent can invoke. */
 export interface AgentTool {
   definition: ToolDefinition;
-  execute(args: Record<string, unknown>, signal?: AbortSignal): Promise<string>;
+  execute(args: Record<string, unknown>, signal?: AbortSignal, ctx?: ToolRunContext): Promise<string>;
 }

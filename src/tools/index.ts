@@ -3,7 +3,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import type { ModelCard } from '../agent/models';
-import { AgentTool, ToolDefinition } from '../agent/types';
+import { AgentTool, FileWriteEvent, ToolDefinition, ToolRunContext } from '../agent/types';
 import type { BackgroundAccess } from '../chat/backgroundHub';
 import { clipText } from '../text';
 import { appendFileTool } from './appendFile';
@@ -627,6 +627,13 @@ export class ToolRegistry {
    * global setting — because the token and the endpoint belong to that card's provider.
    */
   private webCard: (() => ModelCard | undefined) | null = null;
+  /**
+   * The one thing a tool reports back to the host: a file it **wrote**, with both sides of
+   * the change (`FileWriteEvent`). Installed by the session runtime once per node, so the
+   * card's diff is this turn's own bytes — the host never re-reads the file, which would
+   * race the next writer.
+   */
+  private fileWrites: ((change: FileWriteEvent) => void) | null = null;
 
   constructor() {
     this.buildTools();
@@ -689,6 +696,16 @@ export class ToolRegistry {
     this.buildTools();
   }
 
+  /**
+   * Point the three writers at the sink that records what they changed (a file and both
+   * sides of it). Passing `null` turns the report off, which is what a read-only registry
+   * wants; a writable sub-agent's registry is a `subset`, so this is carried over there.
+   */
+  setFileWrites(sink: ((change: FileWriteEvent) => void) | null): void {
+    this.fileWrites = sink;
+    this.buildTools();
+  }
+
   /** A registry with only the named tools (scopes a sub-agent's surface). */
   subset(names: string[]): ToolRegistry {
     const sub = new ToolRegistry();
@@ -702,6 +719,9 @@ export class ToolRegistry {
     // Background-aware sub-agents share the parent's session access: a job a
     // sub-agent spawns belongs to the node whose turn is running.
     sub.backgroundAccess = this.backgroundAccess;
+    // A writable sub-agent's writes are its **own** node's change: the sink reaches the
+    // node the subset was built for, so its card's diff names files that card wrote.
+    sub.fileWrites = this.fileWrites;
     sub.hidden = new Set(this.hidden);
     return sub;
   }
@@ -789,7 +809,8 @@ export class ToolRegistry {
       return `Error: ${missingArgumentError(name, missing, Object.keys(schema.properties), Object.keys(args))}`;
     }
     try {
-      return await tool.execute(args, signal);
+      const ctx: ToolRunContext | undefined = this.fileWrites ? { onFileWritten: this.fileWrites } : undefined;
+      return await tool.execute(args, signal, ctx);
     } catch (err) {
       return `Error: ${err instanceof Error ? err.message : String(err)}`;
     }

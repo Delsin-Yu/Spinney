@@ -35,13 +35,19 @@
   inside it that the reader is reading (`groupHoldsReader`): a thinking row they opened by
   hand and have not closed, or one whose own box they scrolled away from the bottom. The hold
   ends where the reader ends it, so closing that row folds the group **there and then**
-  (`releaseStepsHold`), and reaching the newest content of the log does the same for every
-  unheld group (`settleStepsRead`, wired through the log light's own `onRead`).
+  (`releaseStepsHold`). That is the **only** event that folds a group out from under a reading
+  position: a group folds when the turn says a step is finished printing (a response ends its
+  round: `foldStepsAbove`; the turn's end: `settleSteps`), or when the reader clicks its
+  header. There is deliberately **no fold on scroll**: a `settleStepsRead` used to fold every
+  unheld group the moment the log's light re-engaged at the bottom, on the reading that "what
+  is above has been read" — and the bottom of the log is exactly where the newest group is, so
+  the fold landed while the reader was scrolling *into* a run and shrank the log under them in
+  the same frame.
   `_userTouched` is deliberately **not** a group's hold: it is written once and never
   cleared, so reading it as "the reader is here" kept a group open after the row under it had
   been folded back, with no event left to end it. `setThinkingOpen` / `setToolOpen` /
   `setActiveRow` / `clearActiveRow` / `closeActiveRows` / `setStepsFold` / `foldStepsAbove` /
-  `releaseStepsHold` / `settleStepsRead` in `media/main.js`; `tools/check-webview.js` asserts
+  `releaseStepsHold` in `media/main.js`; `tools/check-webview.js` asserts
   both halves ("the two rows of a turn"), the per-run groups ("steps groups: one per run") and
   the holds ("a group is held open by the thinking row the reader is reading").
 - Transcript scrolling is **per-card and event-driven**, and a card has exactly one
@@ -175,8 +181,11 @@ containers and no more:
 - **`.node-ask`** — the pinned user prompt, Markdown-rendered; it does not change once the
   card exists, and it stays out of the scroller so scrolling a long turn never hides the
   question.
-- **`.node-work`** — the card's **only scroller**, holding every row of the turn in the
+- **`.node-work`** — the card's scroller, holding every row of the turn in the
   order it happened. There are no zones and no window above a fold: the rows are the flow.
+  A group the reader opens scrolls in its own capped body (`.steps-capped`, 320 px) because a
+  run of twenty-five steps otherwise grows the log until the turn's answer is off the card;
+  the live run is never capped.
   The process is grouped **per run of tool rows**: a tool row opens a steps group
   (`.steps`, `data-kind="steps"`) when none is open, an assistant **text** row closes it,
   and the next tool row opens another — so a turn can hold several `Ran N steps` groups
@@ -221,9 +230,9 @@ cap (`--node-max-h`, 840 px) bounds the log, and a long turn scrolls in it.
 **A cold card builds only what it shows, group by group.** A finished card with steps
 paints the flow, **each** group's header and the answer; every group's body is empty until
 the click that opens *that* group (`paintStepsBody` builds it once, from the group's own
-`_lazy` list, and the header's count travels with the group until then). That is also why
-the old scroll *window* now applies only to a tool-less long turn: a card with steps is
-bounded by the folds instead, and `renderNodeItems` skips `paintItemsWindow` for it.
+`_lazy` list, and the header's count travels with the group until then). What bounds a long
+turn is that fold: a card renders every row it holds, and a group's rows do not exist until
+the click that opens it (there is no scroll window over a card's flow any more, see below).
 
 **A folded group also hands its step *details* back, live card or cold one.** A row's
 `.tool-detail` is where a card's weight actually is: the code surface paints
@@ -277,20 +286,23 @@ expanded and leaves nothing in the collapsed cards, a path that grows makes the 
 fall off the edge release their logs (`_itemsCollapsed`, zero rows, same card element), and a
 checkout of an earlier node expands it and brings its log back.
 
-**And a row scrolled out of a card's log is skipped by the engine**
-(`.node-work > .msg, .node-work > .steps, .steps-body > .msg { content-visibility: auto;
-contain-intrinsic-size: auto 48px }`). This is the last cost that measurement found and could
-not explain away: with the path tail, the handed-back details and the kept layer all in place,
-one pan still cost a 50–60 ms task — and the paint lab pinned it to the **card on screen**, not
-to the session: a clone of a real 47-card session (`dom=6778`, `fat=…:1480`) cost 54–56 ms per
-pan, and the same clone with all 874 tool result payloads removed cost 56–60 ms, i.e. nothing.
-So the weight is in the flow's own rows — a 231-item turn is 93 text rows, 40 reasoning rows and
-the group headers between them — and a row outside the card's scrollport has no business being
-laid out or painted. `contain-intrinsic-size: auto <h>` is what makes the skip safe: the engine
-remembers the height the row had when it was last relevant, so the scrollbar of a long log does
-not collapse between two renders, and `48px` is only the first estimate for a row nobody has
-laid out yet. The skips are per row inside the card, which is a finer grain than `.node.cv-skip`
-(a whole card) and does not depend on the camera at all.
+**No row-level skipping inside a card, deliberately.** A row used to be skipped once it left
+the log's scrollport (`content-visibility: auto` plus `contain-intrinsic-size: auto 48px` on
+`.node-work > .msg` / `.node-work > .steps` / `.steps-body > .msg`), and measurement is what
+argued for it: a 231-item turn is 93 text rows, 40 reasoning rows and the group headers
+between them, and a row outside the scrollport has no business being laid out or painted. What
+that bought was paid for where the reader lives. The estimate (48 px), the height the engine
+remembered and the row's real height never agreed, so a card re-flowed its own text while it
+was being scrolled — the answer moved under the pointer, two cards rendered the same content at
+different heights, and the reader could not trust a scroll offset. The rule was therefore
+removed: **a card renders every row it holds**, and a flow's weight is bounded by the fold (a
+group's body is built by the click that opens it, and a folded group hands its details back)
+rather than by the engine. Skipping stays where nothing in view moves — **between** cards
+(`.node.cv-skip`, a card a thousand pixels away, with its box held by `holdCardBox`) and in the
+unload path (`virtUnloadObserver` gives a far card's items back). If a measurement ever shows a
+single card too heavy to paint whole, the answer is the fold (or a row that hands its detail
+back), not a window over the flow: a placeholder that the reader can see through is worse than
+a slower paint.
 
 **It worked, and the numbers are the whole story.** The same clone session, 40 pans each:
 `avgLong 54.0 ms → 1.3 ms`, pans carrying a long task `3 of 3 → 1 of 40` (that one at 51 ms),
@@ -396,7 +408,7 @@ a card that is not the reading surface, and they never held a row.
 was scrolled to — \`rememberScroll\` / \`scrollMemory\` / \`restoreScroll\` on the element, fed
 by a \`scroll\` listener attached when \`createNodeCard\` builds the card — and it is put back
 at that offset after every step that can destroy it: \`renderNodeItems\`' full re-render (a
-\`tree\` / \`path\` repaint) and the window repaint (\`paintItemsWindow\`). It is never restored
+\`tree\` / \`path\` repaint). It is never restored
 while the card is following (the follow light owns the bottom) nor while
 \`_needsBottomScroll\` is still pending, so only two things may move a scroller at all: the
 follow light while it is on, and the once-per-card "opens at its newest content". A restore
@@ -411,12 +423,13 @@ the height of its own content, the engine clamped its \`scrollTop\` to 0 and a r
 released the follow light was thrown to the top of their turn by every token. Nothing on the
 append path measures the log any more.
 
-**The window repaint corrects in both directions.** \`extendItemsWindow\` adjusts the scroll
-position by the height difference whichever way the window grew; it used to correct the
-upward direction only. \`tools/check-webview.js\` pins the whole thing: a released card's log
+**A card renders every row it holds.** There is no window over a flow: a row is real, its
+height is its own, and a repaint never has to correct an estimate (the cost of the window, and
+why it was removed, is in §"No row-level skipping inside a card"). \`tools/check-webview.js\`
+pins the rest: a released card's log
 keeps its offset across a routed append and a \`tree\` / \`path\` repaint, a following card
-still pins its log to the bottom, scrolling a windowed log does not lose the answer as the
-last block, and the direction rule of the light (up releases, the bottom re-engages) is
+still pins its log to the bottom, the answer is the log's last block, and the direction rule of
+the light (up releases, the bottom re-engages) is
 replayed against the stub's own scroll offsets.
 
 ### Diagnosing a stutter (the `[perf] op#` traces)
@@ -1187,22 +1200,16 @@ burst: 15 × `loadAgentItems` in one frame answered with ~5.35 M chars, `dom=269
   queue and an off-screen card is not asked for at all: panning to it is what makes it
   ask. `reset` drops the queue with the old tree, and a node the tree drops leaves the
   queue with its card, so an answer for it can never be rendered.
-- **A finished card with a long transcript renders a window**
-  (`VIRTUAL_ITEM_THRESHOLD` 60, `VIRTUAL_WINDOW` 24): the items near the scroll
-  position are real DOM, everything above/below them is a spacer whose `data-items`
-  count and height stand in for them, so the scrollbar still describes the whole
-  transcript; scrolling extends the window one page at a time (rAF-throttled, and the
-  scroll position is corrected by what the new page added, so the text under the cursor
-  does not jump). The first window is the **tail**, because a finished card opens at its
-  newest content. A **running** node is never windowed — its transcript is appended in
-  place as deltas arrive and the streaming path reads the container's last child back to
-  continue, so re-rendering it from a slice would break the stream. `suppressFollow`
-  keeps a history repaint from panning the tree to the active node.
+- **A card renders every row it holds** — there is no window over a flow any more. It used
+  to keep the newest 24 of a finished card's items and stand a spacer (`data-items`, estimated
+  height) in for the rest; the estimate, the remembered height and the real row never agreed,
+  so the card re-flowed while it was scrolled. What bounds a long turn now is the fold, and the
+  between-card layers (`.node.cv-skip`, the unload path) are where skipping lives.
 
-Both halves are pinned by `tools/check-webview.js` (the burst cap, the released slot,
-the spacer's above-count of 37 for a 61-item card, and that no spacer stands below the
-newest page), and the IntersectionObserver stub there reports "observed = on screen"
-because the sandbox has no layout.
+Both halves are pinned by `tools/check-webview.js`: the burst cap and the released slot, a
+61-item tool-less card rendering 61 answer rows with **no** spacer in it, and the
+IntersectionObserver stub there reports "observed = on screen" because the sandbox has no
+layout.
 
 **Still on the table (measured, not fixed):** the content write is one
 118,860,732-char Memento value, so `persist-done` costs ~1.5 s *inside VS Code*

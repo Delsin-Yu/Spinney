@@ -153,6 +153,23 @@ export interface ImageSourceEntry {
   source: ImageSource;
 }
 
+/**
+ * The one file a call **wrote** (`write_file` / `replace_in_file` / `append_file`).
+ *
+ * It is read out of the call's **own arguments** when the item is created
+ * (`fileAccessOf` in `cardFiles.ts`) and stored on the item rather than re-derived
+ * later: the display copy of `args` is clipped (~8 KiB) and a repaint, a restart or a
+ * card that arrives after the clip would otherwise lose the path — the same reason the
+ * item itself stores `title` and `diff` instead of keeping only the raw call. So this is a
+ * **snapshot of what the model asked for**, not a fact about the disk: the file may since
+ * have moved or gone. A read is deliberately not recorded: it changes nothing, so the
+ * card's file dock has no row for it.
+ */
+export interface FileAccess {
+  /** The path exactly as the call wrote it: workspace-relative or absolute, never resolved. */
+  path: string;
+}
+
 /** One entry of the UI transcript, persisted so a session restores its view. */
 export interface DisplayItem {
   kind: 'user' | 'assistant' | 'tool' | 'notice' | 'background' | 'harness';
@@ -197,6 +214,18 @@ export interface DisplayItem {
    * for every tool that is not a file writer, and both sides then draw nothing.
    */
   diff?: { add: number; del: number };
+  /**
+   * `kind:'tool'` only: both sides of the file this call wrote, as the tool itself reported
+   * them (`FileWriteEvent` in `src/agent/types.ts`) — the text it replaced and the text it
+   * left. It is stored rather than re-read because the second write to a file destroys the
+   * first one's `before`, and a repaint must show the same change the live turn did. Absent
+   * on a call that wrote no file, and on an item stored before this field existed (the card
+   * then falls back to the call's own arguments). Both sides are cut to the host's cap, and
+   * `truncated` says so.
+   */
+  write?: { before: string; after: string; truncated?: boolean };
+  /** `kind:'tool'` only: the file this call **wrote**, or absent. See `FileAccess`. */
+  file?: FileAccess;
   /**
    * `kind:'background'` only: this notice **opens the next round** of its node (a job
    * finished while the node was idle, and the harness started a turn from the notice). It

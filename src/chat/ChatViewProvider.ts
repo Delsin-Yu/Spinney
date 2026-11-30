@@ -6460,6 +6460,12 @@ export class ChatViewProvider implements ControlHost, RuntimeHost {
         // `loadAgentItems` above: a node this session does not have is answered with nothing.
         rt.onNodeItems(String(message.id ?? ''));
         return;
+      case 'loadFileChanges':
+        // A card's file dock asked for the calls that touched one path of that node
+        // (`media/main.js`): the answer is that node's own items for that path, clipped
+        // by the one clipper. A node this session does not have is answered with nothing.
+        rt.onFileChanges(String(message.id ?? ''), String(message.path ?? ''));
+        return;
       case 'userMessage':
         return this.dispatchUserMessage(rt, String(message.text ?? ''), message.attachments ?? []);
       case 'editUserMessage':

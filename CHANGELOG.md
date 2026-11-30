@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A card shows a dock of the files that it wrote.** A card that wrote a file carries a **file
+  dock** above its token line: one folded line, `Edited 4 files` plus the number of lines the
+  card added and removed (green `+`, red `-`, a count of zero left out). A click unfolds it
+  into one row per file, each with its own line counts and its path. A click on a row's counts
+  shows the change of that file inside the dock, in the same viewer a tool step uses, and a
+  second click hides it again, while a click on the path opens the file in an editor tab. A
+  read is not listed: it changes nothing, so a card that only read files shows no dock.
+  A card that wrote no file shows no dock either.
+
 ### Changed
 
 - **The window a compression produced can be deleted on its own.** It keeps its 🗑, like every
@@ -20,6 +31,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   card is numbered one past the highest surviving window instead of one past their count:
   delete window 2 with window 3 still standing and the next window is 4, not a second
   `Context window 2`. With no window left, a card starts again at its own first number.
+- **A card no longer virtualises its own content.** Two mechanisms went: the per-row engine
+  skip (`content-visibility: auto` + `contain-intrinsic-size` on the flow's rows and on an
+  opened group's rows) and the item window over a long tool-less turn (`paintItemsWindow`, 60
+  items / 24 rendered, with estimated spacers). Both saved layout work by estimating a row's
+  height, and the estimate, the remembered height and the real row never agreed: a card
+  re-flowed its own text while it was being scrolled, the answer moved under the pointer, and
+  two cards rendered the same content at different heights. A card now renders every row it
+  holds. Virtualisation stays **between** cards: the off-screen card skip (`.node.cv-skip`)
+  and the unload path (a far card gives its items back).
+
+### Fixed
+
+- **An opened file row shows the change and nothing else.** The dock repeated the row's own
+  facts above each change block — the call's verb and its `+N -M` — under a row that already
+  names the file and a viewer that repeats the path. The change is now the viewer alone; the
+  one line a block can still say is that it is not there yet (`Loading…`, or that the host had
+  nothing for that path). A file written several times opens into its **net** change (one diff,
+  first `before` → last `after`) instead of one stacked diff per call.
+- **A written file shows a real diff.** `write_file` over a whole file used to render as a
+  code surface with no red in it: a full overwrite has no old side in its own arguments, so
+  there was nothing to compare. The three writers now hand the host **both sides** of what
+  they wrote (`DisplayItem.write`, capped at 32 KiB a side and flagged when a side was cut),
+  and the row renders a whole-file diff with line numbers — in the log and in the card's file
+  dock. A `replace_in_file` or `append_file` row gets the same upgrade: it shows the file-level
+  change instead of the fragment its arguments carried.
+- **Scrolling a card's log no longer folds its steps.** The log's follow light re-engaging at
+  the bottom used to fold every group nobody was holding (`settleStepsRead`), and the bottom of
+  the log is where the newest group is, so it fired while the reader was scrolling *into* a run
+  and the shrink moved everything under them in the same frame. A group folds when the turn
+  says a step is finished printing (a response ends its round, or the turn ends) or when the
+  reader clicks its header. A reading position is never a fold event.
+- **An opened run of steps no longer pushes the turn's answer off the card.** A group the
+  reader opens reads in its own capped box (320 px, with its own scrollbar), so a run of
+  twenty-five steps no longer grows the log by six hundred pixels and leaves the answer
+  somewhere below the fold with no way to see both. The run that is still taking rows is
+  never capped: its steps arrive into the body and the log's follow light is what keeps the
+  newest one on screen (`.steps-capped` / `setStepsFold` in `media/main.js`).
 
 ## [0.7.2] - 2026-11-23
 
