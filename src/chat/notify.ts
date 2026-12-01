@@ -138,6 +138,18 @@ export class TurnNotifier implements vscode.Disposable {
   private readonly watches = new Map<string, WatchTerminal>();
   /** Sessions whose watch task ended before its terminal was even created. */
   private readonly ending = new Set<string>();
+  /**
+   * A serial for the next watch task's **definition**, never for the user to see.
+   *
+   * It exists because a task's identity is not its name: `mainThreadTask.TaskDTO.to` builds
+   * `_id` as `${extensionId}.${definition._key}`, and `definition._key` hashes **only the
+   * properties `contributes.taskDefinitions` declares** for that type. Two watch tasks that
+   * hashed alike were "the same task" to the workbench, so starting the second while the
+   * first was still ending made the task service reveal its terminal and raise its
+   * `Select an instance to terminate` picker (`_handleInstancePolicy`, whose default policy
+   * is `prompt`) — a QuickPick over a composer the user was typing into.
+   */
+  private watchSerial = 0;
   private disposed = false;
 
   constructor(private readonly host: TurnNotifierHost) {
@@ -273,7 +285,9 @@ export class TurnNotifier implements vscode.Disposable {
       return terminal;
     });
     const task = new vscode.Task(
-      { type: TURN_TASK_TYPE, session: sessionId },
+      // `watch` is what keeps two turns from looking like one task (see `watchSerial`); it
+      // is identity only and never reaches the toast, which reads the task's `name`.
+      { type: TURN_TASK_TYPE, session: sessionId, watch: ++this.watchSerial },
       // A task needs a scope, and the workspace one does not exist when no folder is open
       // (no-folder mode) — the global scope always does.
       vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0

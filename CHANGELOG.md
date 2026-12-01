@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A finished turn no longer opens a picker over the composer.** Each borrowed task now
+  carries a per-turn serial in its definition, and the contribution **declares** the
+  definition's properties. A task's identity is not its name: VS Code builds it as
+  `${extensionId}.${definition._key}`, and `_key` hashes only the properties
+  `contributes.taskDefinitions` declares, so with `"properties": {}` every watch task in the
+  window looked like the same task. Starting a turn before the previous one had finished
+  ending therefore tripped the workbench's instance policy: it revealed the terminal and
+  raised `Select an instance to terminate` — a QuickPick landing on a composer someone was
+  typing into.
+
 ## [0.7.3] - 2026-11-30
 
 ### Added

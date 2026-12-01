@@ -202,7 +202,14 @@
     "taskDefinitions": [
       {
         "type": "spinney-turn",
-        "properties": {},
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "watch": {
+            "type": "number"
+          }
+        },
         "required": []
       }
     ],

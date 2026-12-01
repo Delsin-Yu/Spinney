@@ -113,7 +113,13 @@ VS Code **1.105** (no handler at all), and `tasks.executeTask` is what the exten
 no `TaskProvider` is registered, because the workbench classifies an API-started task as
 `TaskRunSource.User`. Read live (`mode()`), per **window**, and never on a timer: a notice
 clears when its tab comes on screen, on its own click, or when that session's next turn
-starts — a `Stop` is never announced).
+starts — a `Stop` is never announced). The definition carries a per-turn `watch` serial and
+the contribution **declares** `session` + `watch`, because a task's `_id` is
+`${extensionId}.${definition._key}` and `_key` hashes only the **declared** properties
+(`TaskDefinition.createTaskIdentifier`): with `"properties": {}` every watch task in the
+window shared one id, so a turn started while the previous one was still ending made
+`_handleInstancePolicy` (default policy `prompt`) reveal the terminal and raise
+`Select an instance to terminate` over the composer.
 `SubAgentPool` clamps `maxConcurrentSubagents`
 to **≥ 1** (a non-positive limit would otherwise deadlock every sub-agent).
 `httpApi.enabled` (default `false` — the local control plane) and `httpApi.port`
