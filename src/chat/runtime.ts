@@ -323,6 +323,21 @@ const COMPRESS_BLOCKED_TOOLS = [
 const DEFAULT_SUB_AGENT_SYNC_SEC = 300;
 
 /**
+ * How long a streaming turn's text is held before it goes out as one message — the window
+ * both paths share: a main turn's `flushStreamDeltas`, and a sub-agent's own buffer
+ * (`Runtime.queueSubStream`). 50 ms is about one frame at 20 fps and it is what the main
+ * path was measured at (`stream-flush n=30 window=2006ms`: ~15 messages a second).
+ *
+ * The sub-agent path used to post **one message per provider delta** instead, and that is
+ * the difference that froze a window: three parallel sub-agents pushed 200–490 stream
+ * messages a second into one webview (`webview-stream-stats msg=4259 handle=11242
+ * ms=11941 backlog=2585/3212/3277`), every one of them writing into a card of 9–10 k
+ * elements, while the host's own coalesced main stream stayed at ~12 a second. The
+ * renderer saturated, the port queue grew past 7 s, and the window stopped answering.
+ */
+const STREAM_FLUSH_MS = 50;
+
+/**
  * How long a `spawn_agents` / `send_agent_message` call in `sync` mode may hold the
  * turn — `spinney.subAgentSyncSeconds` in seconds, read live so an edited setting
  * applies to the next call without a reload. A batch still running when that window
@@ -1011,6 +1026,17 @@ export class SessionRuntime {
    */
   readonly runningSubAgents = new Map<string, { agent: Agent; abort: AbortController; settled: Promise<void> }>();
 
+/**
+ * A streaming sub-agent's pending text, per node: what one `STREAM_FLUSH_MS` window holds
+ * before it goes out as a single `delta` / `thinkingDelta` (see `queueSubStream`). The node
+ * is kept here rather than looked up again because the flush commits into its
+ * `displayItems` and the entry is dropped the moment the run finishes.
+ */
+private readonly subStreams = new Map<
+  string,
+  { node: TreeNode; text: string; thinking: string; timer: ReturnType<typeof setTimeout> | null }
+>();
+
   /**
    * Completion signals waiting to be delivered, keyed by the node that owns the
    * work. There is **one** queue for both producers (background terminals and
@@ -1055,6 +1081,14 @@ export class SessionRuntime {
   private streamFlushCount = 0;
   private streamFlushBytes = 0;
   private streamFlushWindow = 0;
+  /**
+   * How many messages those flushes actually posted (`msg`), and the most turns that were
+   * streaming at once while they did (`runs`). `n` alone could not answer the one question
+   * a parallel spawn raises: four sub-agents flushing every 50 ms is 4× the messages over
+   * the same 2 s window, and a reader had no way to divide by the concurrency.
+   */
+  private streamFlushMsgs = 0;
+  private streamFlushRuns = 0;
 
   /**
    * The **session seed**: the card id and the level a session whose nodes recorded
@@ -4880,6 +4914,16 @@ export class SessionRuntime {
           usage: item.usage ? { ...item.usage } : undefined,
         })),
         contextBaseId: src.contextBaseId === src.id ? copyId : undefined,
+        // The card and level **every** copy records: a fork continues the whole tree under
+        // the live setup (that is what `materialised` was just built for, and what the
+        // epoch owners below freeze), while `cardIdForNode` reads a node's own `model`
+        // before any ancestor's. A copy that kept the source node's card would report the
+        // old setup in the dropdown and the ctx indicator, claim a drift against the
+        // envelope it was just handed, and let `beginInjectedTurn` run a ▶ Continue on it
+        // with the card the old tree was built with. The healed id and the clamped level
+        // are the same two values `freezeEpoch` puts on the envelopes below.
+        model: card.id,
+        effort: normalizeEffort(card, effort),
         // Re-frozen below for the nodes that own an envelope; a copy must never point at
         // the old tree's epoch.
         epoch: undefined,
@@ -4891,10 +4935,10 @@ export class SessionRuntime {
       const src = session.nodes[id];
       const copy = session.nodes[idMap.get(id)!];
       if (src.epoch || id === sourceRootId) {
-        const frozen = this.freezeEpoch(copy, cardId, effort);
-        copy.epoch = frozen;
-        copy.model = frozen.cardId;
-        copy.effort = frozen.effort;
+        // A fresh envelope on every node that owns one, so a copy never points at the old
+        // tree's epoch. It carries the live card and level, which is what the copy already
+        // records above — a fork's chain and its node's own card agree by construction.
+        copy.epoch = this.freezeEpoch(copy, cardId, effort);
       }
     }
     const newRootId = idMap.get(sourceRootId)!;
@@ -5569,7 +5613,7 @@ export class SessionRuntime {
     run.flushTimer = setTimeout(() => {
       run.flushTimer = null;
       this.flushStreamDeltas(run);
-    }, 50);
+    }, STREAM_FLUSH_MS);
   }
 
   private flushStreamDeltas(run: TurnRun): void {
@@ -5592,13 +5636,18 @@ export class SessionRuntime {
     if (this.streamFlushWindow === 0) {
       this.streamFlushWindow = now;
     }
+    // The peak, not the live count: a burst that is over by the time the line is written
+    // still has to show itself, which is the same reason `workPeek()` keeps peaks.
+    this.streamFlushRuns = Math.max(this.streamFlushRuns, this.runs.size);
     if (text) {
       this.commitTextDelta(run, text);
       this.post({ type: 'delta', text, nodeId: run.nodeId });
+      this.streamFlushMsgs++;
     }
     if (thinking) {
       this.commitThinkingDelta(run, thinking);
       this.post({ type: 'thinkingDelta', text: thinking, nodeId: run.nodeId });
+      this.streamFlushMsgs++;
     }
     if (tools > 0) {
       for (const [index, draft] of run.pendingTools) {
@@ -5613,16 +5662,20 @@ export class SessionRuntime {
           name: draft.name,
           nodeId: run.nodeId,
         });
+        this.streamFlushMsgs++;
       }
       run.pendingTools.clear();
     }
     if (now - this.streamFlushWindow >= 2000) {
       perf(
         () =>
-          `stream-flush n=${this.streamFlushCount} bytes=${this.streamFlushBytes} ` +
+          `stream-flush runs=${this.streamFlushRuns} n=${this.streamFlushCount} ` +
+          `msg=${this.streamFlushMsgs} bytes=${this.streamFlushBytes} ` +
           `window=${now - this.streamFlushWindow}ms items=${run.items.length}`,
       );
       this.streamFlushCount = 0;
+      this.streamFlushMsgs = 0;
+      this.streamFlushRuns = 0;
       this.streamFlushBytes = 0;
       this.streamFlushWindow = now;
     }
@@ -6391,14 +6444,17 @@ export class SessionRuntime {
     const items = node.displayItems;
     switch (event.type) {
       case 'streamDelta':
-        this.commitSubText(items, event.content);
-        this.post({ type: 'delta', text: event.content, nodeId: id });
+        // Buffered, never posted per delta: this is the one path that used to outrun the
+        // renderer (see `queueSubStream`).
+        this.queueSubStream(node, 'text', event.content);
         break;
       case 'reasoningDelta':
-        this.commitSubThinking(items, event.content);
-        this.post({ type: 'thinkingDelta', text: event.content, nodeId: id });
+        this.queueSubStream(node, 'thinking', event.content);
         break;
       case 'toolStart':
+        // The tool row has to come after the text that led to it, so the buffer settles
+        // first: a pending delta would otherwise land below the call it belongs above.
+        this.flushSubStream(id);
         this.commitSubTool(items, event.id, event.name, event.args, event.startedAt);
         this.post({ type: 'toolStart', id: event.id, name: event.name, args: clipForUi(event.args, 8 * 1024), title: toolTitleFromArgs(event.args), index: event.index, nodeId: id, startedAt: event.startedAt });
         break;
@@ -6416,23 +6472,103 @@ export class SessionRuntime {
         }
         break;
       case 'usage':
+        // Same reason as `toolStart`: the usage belongs to the item the buffered text
+        // closes, so it must not be written onto the item before it.
+        this.flushSubStream(id);
         this.commitSubUsage(items, event.usage);
         this.post({ type: 'usage', usage: nodeUsageTotal({ displayItems: items }), nodeId: id, cachePct: nodeCacheRate({ displayItems: items }) ?? null });
         break;
       case 'status':
         break;
       case 'done':
+        this.endSubStream(id);
         finish('done', this.subAgentSummary(items));
         break;
       case 'interrupted':
+        this.endSubStream(id);
         finish('killed', 'interrupted');
         break;
       case 'error':
+        this.endSubStream(id);
         finish('error', event.message);
         break;
       default:
         break;
     }
+  }
+
+  /**
+   * Buffer one chunk of a sub-agent's stream until its flush window closes.
+   *
+   * WHY THIS EXISTS. `handleSubAgentEvent` used to post one message per provider delta. A
+   * main turn's stream is coalesced (`flushStreamDeltas`, one message per
+   * `STREAM_FLUSH_MS`), so it costs the webview about 12 messages a second; a sub-agent's
+   * was not, so three of them pushed **200–490 a second** into one document
+   * (`webview-stream-stats msg=4259 handle=11242 ms=11941 backlog=2585/3212/3277`). Each of
+   * those wrote into a card of 9–10 k elements at 40 ms apiece (`webview-handler
+   * message=delta ms=41 cardKind=agent card=10492`), so the renderer spent 96 % of a 14.5 s
+   * window handling stream messages, the port queue reached 7.8 s and the window stopped
+   * answering for 4–6 s. Nothing user-visible changes: the same text reaches the same rows,
+   * 20–50 times less often.
+   */
+  private queueSubStream(node: TreeNode, part: 'text' | 'thinking', text: string): void {
+    if (!text) {
+      return;
+    }
+    let buf = this.subStreams.get(node.id);
+    if (!buf) {
+      buf = { node, text: '', thinking: '', timer: null };
+      this.subStreams.set(node.id, buf);
+    }
+    if (part === 'text') {
+      buf.text += text;
+    } else {
+      buf.thinking += text;
+    }
+    if (buf.timer) {
+      return;
+    }
+    buf.timer = setTimeout(() => this.flushSubStream(node.id), STREAM_FLUSH_MS);
+  }
+
+  /**
+   * Write one sub-agent's buffered stream as one message. Idempotent and safe at any point:
+   * `toolStart` and `usage` call it so their own message lands last, and the terminal
+   * events call it through `endSubStream` so the tail is never lost.
+   */
+  private flushSubStream(nodeId: string): void {
+    const buf = this.subStreams.get(nodeId);
+    if (!buf) {
+      return;
+    }
+    if (buf.timer) {
+      clearTimeout(buf.timer);
+      buf.timer = null;
+    }
+    const text = buf.text;
+    const thinking = buf.thinking;
+    buf.text = '';
+    buf.thinking = '';
+    if (!text && !thinking) {
+      return;
+    }
+    const items = buf.node.displayItems;
+    // The main path's order, for its reason: the host carries both halves on one item, so
+    // the text is committed first and the reasoning joins it.
+    if (text) {
+      this.commitSubText(items, text);
+      this.post({ type: 'delta', text, nodeId });
+    }
+    if (thinking) {
+      this.commitSubThinking(items, thinking);
+      this.post({ type: 'thinkingDelta', text: thinking, nodeId });
+    }
+  }
+
+  /** Settle a finished sub-agent's stream and forget its buffer. */
+  private endSubStream(nodeId: string): void {
+    this.flushSubStream(nodeId);
+    this.subStreams.delete(nodeId);
   }
 
   // ---- Sub-agent displayItems commits (kept in sync with the main handler) ----

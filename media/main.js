@@ -450,17 +450,233 @@
     perfMessages++;
     if (!msg || typeof msg !== 'object') return;
     try {
+      // Every host message goes into the ring a stall dumps; the streamed ones are costed
+      // as well. Both are O(1), and both are what the last freeze was missing: the ring
+      // says what was on the wire, the window says how far behind the tab had fallen.
+      noteStreamTail(msg, ms);
+      if (STREAM_COST_TYPES.has(msg.type)) noteStreamCost(msg, ms);
       // A host message that arrives mid-gesture is the third suspect, next to a slow
       // frame and a slow handler: a tree/path repaint landing under a finger or a caret.
       perfGestureHost(typeof msg.type === 'string' ? msg.type : '');
       if (msg.traceId !== undefined && msg.traceId !== null) {
         perfTraceMessage(msg, ms);
       } else if (ms >= SLOW_HANDLER_MS) {
-        perfPost('handler', { message: String(msg.type || '?'), ms: Math.round(ms) });
+        perfPost(
+          'handler',
+          Object.assign({ message: String(msg.type || '?'), ms: Math.round(ms) }, perfCardOf(msg)),
+        );
       }
       if (STREAM_MESSAGE_TYPES.has(msg.type)) armFrameWatch('stream', STREAM_WATCH_MS);
     } catch (err) {
       /* a probe must never break the UI */
+    }
+  }
+
+  // ---- The stream that outran the renderer ------------------------------------
+  // The freeze that had no number in this file: a tab falling behind a streamed turn.
+  // `webview-handler` says what one handler cost, never how long the message sat in the
+  // port before its handler started, so the failure mode that actually stops a window is
+  // invisible here. The host keeps posting (measured 18 messages/s over a 2 s window), the
+  // renderer retires only what it can per frame, and the queue grows until it drains in one
+  // enormous frame. Measured on the 2026-12-02 freeze, four parallel sub-agents on a
+  // `dom=47755` session: one frame of 4402 ms, 19686 DOM mutations, 848 `thinkingDelta`
+  // messages handled inside it, and the window manager reported "not responding".
+  //
+  // Two reports answer it, and both stay quiet unless more than one node streams at once:
+  //
+  //   * `webview-stream-stats`, once per window while >= STREAM_STATS_MIN_NODES nodes
+  //     stream: messages handled, the total and p50/p90/max handler cost, the
+  //     post-to-handle delay (the queue itself, which no other line could see) and drops.
+  //   * `webview-stall-tail`, dumped when the frame sampler finds a real gap: the last
+  //     STREAM_TAIL_SIZE host messages, oldest first, with the cost and the delay each one
+  //     came through. That is the ring around the freeze.
+  //
+  // Cost: plain counters, two fixed-size sample rings and one small ring of objects. A
+  // single streaming node writes nothing, which is the normal case.
+  const STREAM_STATS_WINDOW_MS = 10000;
+  const STREAM_STATS_MIN_NODES = 2;
+  const STREAM_TAIL_SIZE = 64;
+  const LATENCY_SAMPLE_SIZE = 256;
+  /** The types a turn posts per flush: the messages whose rate is "the stream". */
+  const STREAM_COST_TYPES = new Set([
+    'delta', 'thinkingDelta', 'toolCallDelta', 'toolStart', 'toolEnd',
+  ]);
+
+  let streamStats = null;      // the window in flight; null when nothing streamed lately
+  let streamStatsTimer = null; // the window's own timer; it reports and clears both
+  /** The ring a stall dumps: the last STREAM_TAIL_SIZE host messages, newest last. */
+  const streamTail = [];
+
+  /** A fixed-size sample ring: `v` holds the newest LATENCY_SAMPLE_SIZE values. */
+  function sampleRing() {
+    return { v: [], i: 0 };
+  }
+
+  function addSample(ring, value) {
+    if (ring.v.length < LATENCY_SAMPLE_SIZE) {
+      ring.v.push(value);
+      return;
+    }
+    ring.v[ring.i] = value;
+    ring.i = (ring.i + 1) % LATENCY_SAMPLE_SIZE;
+  }
+
+  /** Nearest-rank percentile of a ring, `p` as a fraction; 0 when it holds nothing. */
+  function samplePct(ring, p) {
+    const n = ring.v.length;
+    if (!n) return 0;
+    const sorted = ring.v.slice().sort((a, b) => a - b);
+    return Math.round(sorted[Math.max(0, Math.min(n - 1, Math.ceil(n * p) - 1))]);
+  }
+
+  /** One streamed message's cost, counted into the window (`reportStreamStats` writes it). */
+  function noteStreamCost(msg, ms) {
+    const now = perfNow();
+    if (!streamStats) {
+      streamStats = {
+        startAt: now,
+        msg: 0,
+        handle: 0,
+        handleMax: 0,
+        handleSamples: sampleRing(),
+        lagSamples: sampleRing(),
+        lagN: 0,
+        lagMax: 0,
+        nodes: new Set(),
+        drops: perfDrops,
+      };
+    }
+    const st = streamStats;
+    st.msg++;
+    st.handle += ms;
+    addSample(st.handleSamples, ms);
+    if (ms > st.handleMax) st.handleMax = ms;
+    // The wait in the port: `sentAt` is the host's clock at the moment it handed the
+    // message over (same machine, so the two clocks agree). A message without one counts
+    // as nothing rather than as zero, so an older host cannot read as a fast one.
+    const sentAt = typeof msg.sentAt === 'number' ? msg.sentAt : 0;
+    if (sentAt > 0) {
+      const lag = Math.max(0, Date.now() - sentAt);
+      st.lagN++;
+      addSample(st.lagSamples, lag);
+      if (lag > st.lagMax) st.lagMax = lag;
+    }
+    const nodeId = typeof msg.nodeId === 'string' ? msg.nodeId : '';
+    if (nodeId) st.nodes.add(nodeId);
+    if (!streamStatsTimer) streamStatsTimer = setTimeout(reportStreamStats, STREAM_STATS_WINDOW_MS);
+  }
+
+  /**
+   * Close the window. One node streaming is the ordinary case and says nothing, so nothing
+   * is written for it; the timer is not re-armed either, which is what keeps a turn that
+   * has ended at zero cost.
+   */
+  function reportStreamStats() {
+    streamStatsTimer = null;
+    const st = streamStats;
+    streamStats = null;
+    if (!st) return;
+    if (st.nodes.size < STREAM_STATS_MIN_NODES) return;
+    try {
+      perfPost('stream-stats', {
+        ms: Math.round(perfNow() - st.startAt),
+        nodes: st.nodes.size,
+        msg: st.msg,
+        handle: Math.round(st.handle),
+        p50: samplePct(st.handleSamples, 0.5) + 'ms',
+        p90: samplePct(st.handleSamples, 0.9) + 'ms',
+        max: Math.round(st.handleMax) + 'ms',
+        // p50/p90/max of the delay, one field: it is one distribution.
+        backlog: st.lagN ? `${samplePct(st.lagSamples, 0.5)}/${samplePct(st.lagSamples, 0.9)}/${Math.round(st.lagMax)}` : 'none',
+        drops: perfDrops - st.drops,
+        dom: perfDomCount(),
+        cards: Object.keys(nodeEls).length,
+      });
+    } catch (err) {
+      /* a probe must never break the UI */
+    }
+  }
+
+  /** Remember one host message for the ring a stall dumps (`dumpStreamTail`). */
+  function noteStreamTail(msg, ms) {
+    const sentAt = typeof msg.sentAt === 'number' ? msg.sentAt : 0;
+    streamTail.push({
+      at: perfNow(),
+      type: typeof msg.type === 'string' ? msg.type : '?',
+      node: typeof msg.nodeId === 'string' ? msg.nodeId.slice(0, 24) : '',
+      ms: Math.round(ms),
+      lag: sentAt > 0 ? Math.max(0, Math.round(Date.now() - sentAt)) : -1,
+      chars: typeof msg.text === 'string' ? msg.text.length : 0,
+    });
+    if (streamTail.length > STREAM_TAIL_SIZE) streamTail.shift();
+  }
+
+  /**
+   * Write the ring the frame sampler caught: one summary line, then one line per message,
+   * oldest first. Only called after a real gap, and it empties the ring, so one freeze is
+   * one dump (a tab that keeps stalling repeats at most once per `STALE_REPEAT_MS`).
+   */
+  function dumpStreamTail(reason, gapMs) {
+    const entries = streamTail.slice();
+    streamTail.length = 0;
+    try {
+      const counts = Object.create(null);
+      for (const entry of entries) counts[entry.type] = (counts[entry.type] || 0) + 1;
+      const types = Object.keys(counts)
+        .map((type) => type + ':' + counts[type])
+        .join(',');
+      perfPost('stall-tail', {
+        reason,
+        gap: Math.round(gapMs) + 'ms',
+        entries: entries.length,
+        types,
+      });
+      const now = perfNow();
+      entries.forEach((entry, i) => {
+        // `msg=`, never `type=`: `perfPost` merges its fields over `{ type, kind }`, and a
+        // field named `type` would replace the report's own type, sending the whole report
+        // down the message dispatcher as if it were a thinking delta.
+        perfPost('stall-tail', {
+          i: i + 1 + '/' + entries.length,
+          age: Math.round(now - entry.at) + 'ms',
+          msg: entry.type,
+          node: entry.node,
+          handle: entry.ms + 'ms',
+          lag: entry.lag < 0 ? 'none' : entry.lag + 'ms',
+          chars: entry.chars,
+        });
+      });
+    } catch (err) {
+      /* a probe must never break the UI */
+    }
+  }
+
+  /**
+   * Where a slow message landed: the node, its kind and how many elements its card holds.
+   *
+   * `message=thinkingDelta ms=42` alone cannot say whether 42 ms is that message's price or
+   * the size of the card it landed in, and that difference is the whole diagnosis (one card
+   * of 10118 elements against twenty of 500). The element count is a subtree walk, so it
+   * runs only for a handler that was already slow — the rare path by definition.
+   */
+  function perfCardOf(msg) {
+    try {
+      const id = typeof msg.nodeId === 'string' ? msg.nodeId : '';
+      if (!id) return null;
+      const card = nodeEls[id];
+      if (!card) return { nodeId: id, cardKind: 'none' };
+      const meta = treeNodes[id] || null;
+      // `cardKind`, never `kind`: `perfPost` merges its fields *over* `{ type, kind }`, so a
+      // field of that name would replace the report's own kind and turn this line into a
+      // `webview-agent` one (the same trap the drop counter documents).
+      return {
+        nodeId: id,
+        cardKind: (meta && meta.kind) || 'turn',
+        card: card.getElementsByTagName('*').length,
+        items: meta && meta.items ? meta.items.length : undefined,
+      };
+    } catch (err) {
+      return null;
     }
   }
 
@@ -1200,6 +1416,10 @@
       doc: perfDocBox(),
       zoom: perfZoom(),
     });
+    // …and what was on the wire around it: the ring of host messages that led here. The
+    // sampler is the only thing still running inside a frozen document, so this is the
+    // one moment the ring can be written at all (see `dumpStreamTail`).
+    dumpStreamTail('stale', gap);
   }
 
   /** One observed frame: count it, and close a stall episode when there was one. */

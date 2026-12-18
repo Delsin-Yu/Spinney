@@ -47,7 +47,7 @@ import * as path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { NEVER_MATCHES, SEARCH_TOKEN, buildFixture, fixtureDigest, formatFixture } from './fixture.mjs';
-import { SIM_MODEL, startMock } from './mock-provider.mjs';
+import { SIM_MODEL, startMock, stepsReply } from './mock-provider.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
@@ -419,7 +419,7 @@ function toolCallOf(events) {
   }
 }
 
-const TOOLS_MAIN = ['read_file', 'search_files', 'spawn_agents', 'send_agent_message', 'create_session', 'send_session_prompt', 'wait_for_session_idle', 'interrupt_session', 'list_sessions', 'list_nodes'].map((name) => ({ type: 'function', function: { name } }));
+const TOOLS_MAIN = ['read_file', 'list_dir', 'search_files', 'spawn_agents', 'send_agent_message', 'create_session', 'send_session_prompt', 'wait_for_session_idle', 'interrupt_session', 'list_sessions', 'list_nodes'].map((name) => ({ type: 'function', function: { name } }));
 const TOOLS_SUB = ['read_file', 'search_files', 'spawn_readonly_agents'].map((name) => ({ type: 'function', function: { name } }));
 
 function conversation(rounds, extra) {
@@ -502,6 +502,53 @@ async function selftest(flags) {
   c.add('a request with no tools is never answered with a tool call', !noToolsBody.choices?.[0]?.message?.tool_calls);
   const syncReply = await ask(mock, { model: SIM_MODEL, stream: false, messages: conversation(0), tools: TOOLS_MAIN });
   c.add('stream:false answers plain JSON with the same tool call', (JSON.parse(syncReply.text).choices?.[0]?.message?.tool_calls || [])[0]?.function?.name === 'search_files');
+
+  // The GUI script (`--script steps`): a fake thinking block, one **real** read-only tool per
+  // round, a step line per round, then a summary that puts the card named by the frozen prompt
+  // next to the model the request was sent as. Driven over HTTP, so what is checked is the SSE
+  // shape the client really parses, not just the pure function's return value.
+  const steps = await startMock({ log: `${flags.mockLog}.steps`, fixtureRoot: flags.fixture, script: 'steps', workspace: REPO, delayMs: 0 });
+  const systemLine = (card) =>
+    `You are a tool-using agent.\nYou are currently running on the "${card}" model.\nYour reasoning effort is currently set to "medium".`;
+  const turnMessages = (rounds, card = 'Sim A (sim-a)') => {
+    const messages = [{ role: 'system', content: systemLine(card) }, { role: 'user', content: 'do a little work' }];
+    for (let i = 0; i < rounds; i++) {
+      messages.push({ role: 'assistant', content: null, tool_calls: [{ id: `c${i}`, type: 'function', function: { name: 'list_dir', arguments: '{}' } }] });
+      messages.push({ role: 'tool', tool_call_id: `c${i}`, content: 'ok' });
+    }
+    return messages;
+  };
+  const stepsAsk = async (rounds, model = 'sim-a', card) =>
+    parseSse((await ask(steps, { model, stream: true, messages: turnMessages(rounds, card), tools: TOOLS_MAIN })).text);
+  const deltaOf = (events, field) =>
+    events
+      .map((e) => (typeof e.json?.choices?.[0]?.delta?.[field] === 'string' ? e.json.choices[0].delta[field] : ''))
+      .join('');
+  const first = await stepsAsk(0);
+  const thinkingAt = first.findIndex((e) => (e.json?.choices?.[0]?.delta?.reasoning_content || '').length > 0);
+  const textAt = first.findIndex((e) => (e.json?.choices?.[0]?.delta?.content || '').length > 0);
+  c.add('steps: a fake thinking block is streamed', deltaOf(first, 'reasoning_content').length > 20, deltaOf(first, 'reasoning_content').slice(0, 48));
+  c.add('  … before the answer text', thinkingAt >= 0 && textAt > thinkingAt, `${thinkingAt} < ${textAt}`);
+  const step1 = toolCallOf(first);
+  c.add('  … round 0 calls a tool the request advertises', step1?.name === 'list_dir', String(step1?.name));
+  c.add(
+    '  … with arguments that fit the current schema',
+    typeof step1?.args?.path === 'string' && Object.keys(step1.args).every((key) => ['path', 'glob', 'recursive'].includes(key)),
+    JSON.stringify(step1?.args),
+  );
+  c.add('  … and a step line in the answer', /Step 1\/2/.test(deltaOf(first, 'content')), deltaOf(first, 'content').trim().slice(0, 48));
+  const step2 = toolCallOf(await stepsAsk(1));
+  c.add('  … round 1 is the other tool', step2?.name === 'read_file' && step2.name !== step1?.name, String(step2?.name));
+  const stepsClosing = await stepsAsk(2);
+  c.add('  … round 2 stops calling tools', toolCallOf(stepsClosing) === null);
+  c.add('  … and its summary names this request\'s model', /wire model: `sim-a`/.test(deltaOf(stepsClosing, 'content')), deltaOf(stepsClosing, 'content').split('\n')[2]);
+  c.add('  … and reports agreement when the frozen prompt matches', /agreement: OK/.test(deltaOf(stepsClosing, 'content')));
+  const mismatch = deltaOf(await stepsAsk(2, 'sim-b'), 'content');
+  c.add('  … and a MISMATCH naming both cards when it does not', /agreement: MISMATCH/.test(mismatch) && /Sim A \(sim-a\)/.test(mismatch), mismatch.split('\n').find((l) => l.includes('agreement')));
+  const bare = toolCallOf(parseSse((await ask(steps, { model: SIM_MODEL, stream: true, messages: [{ role: 'user', content: 'name this session' }] })).text));
+  c.add('  … and a request with no tools never gets one', bare === null);
+  c.add('  … the log says which script answered', (await (await fetch(`${steps.url}/__sim/stats`)).json()).script === 'steps');
+  await steps.close();
 
   const before = mock.stats.requests;
   const burst = await Promise.all(Array.from({ length: 15 }, () => ask(mock, { model: SIM_MODEL, stream: true, messages: conversation(0), tools: TOOLS_MAIN })));
@@ -869,6 +916,164 @@ function makeClient(port, token) {
     }
     return { status: res.status, json, text };
   };
+}
+
+/**
+ * The `--gui` window's settings: the mock installed as the **built-in** provider row (so the
+ * `DEEPSEEK_API_KEY` the launch already sets is the one it uses) and **two** cards whose context
+ * windows differ by a factor of four.
+ *
+ * Two cards, not one: the ctx indicator is a readout of the checked-out node's card's window, so
+ * switching A → B must move that number. One card could not tell "the dropdown moved" from "the
+ * indicator moved with it".
+ */
+const GUI_SETTINGS = (mockUrl, port) => ({
+  'security.workspace.trust.enabled': false,
+  'workbench.startupEditor': 'none',
+  'window.restoreWindows': 'none',
+  'extensions.ignoreRecommendations': true,
+  'telemetry.telemetryLevel': 'off',
+  'update.mode': 'none',
+  'spinney.providers': {
+    default: { name: 'Sim mock', baseUrl: mockUrl, balance: 'deepseek', concurrency: 0 },
+  },
+  'spinney.modelCards': {
+    'sim-a': { name: 'Sim A', providerId: 'default', oaiModel: 'sim-a', contextWindow: 262144, concurrency: 0, defaultEffort: 'medium' },
+    'sim-b': { name: 'Sim B', providerId: 'default', oaiModel: 'sim-b', contextWindow: 1048576, concurrency: 0, defaultEffort: 'medium' },
+  },
+  'spinney.model': 'sim-a',
+  'spinney.maxConcurrentSubagents': 4,
+  'spinney.autoSessionTitles': false,
+  'spinney.httpApi.enabled': true,
+  'spinney.httpApi.port': port,
+});
+
+/**
+ * `--gui`: the same throwaway window, pointed at the `steps` mock, **for a human to click**.
+ *
+ * Nothing is driven and nothing is asserted: this mode exists because verifying a UI behaviour
+ * (a dropdown, a drift line, the ctx readout) costs real tokens against a real provider, and the
+ * only honest way to check one is to click it. The window is the harness's own
+ * (`--user-data-dir` / `--extensions-dir`), so the developer's settings, `spinney.model` and real
+ * sessions are untouched — the store lock lives under the profile's own storage root, so the
+ * developer's window keeps its workspace ownership.
+ *
+ * Ctrl+C stops it: the window is killed by its profile's command line and the mock is closed.
+ */
+async function guiRun(flags) {
+  const code = resolveCode();
+  if (!code.exe || !code.cli) {
+    return failRun('no VS Code CLI found (`code` on PATH)', 'set HYPER_VSCODE_CODE to Code.exe.');
+  }
+  const installed = findInstalledExtension(userExtensionsDir(), flags.extension);
+  if (!installed) {
+    return failRun('no installed de-yu.spinney-* extension', 'run `powershell -File build-deploy.ps1` first.');
+  }
+  const profile = path.join(REPO, '.spinney', 'sim', 'gui-profile');
+  const mockLog = path.join(REPO, '.spinney', 'sim', 'gui-requests.jsonl');
+  const perfLog = path.join(REPO, '.spinney', 'sim', 'gui-perf.log');
+  const port = flags.port;
+  const token = crypto.randomBytes(24).toString('hex');
+
+  console.log('sim --gui (dev tooling; a throwaway window, never the developer\u2019s)');
+  console.log(`  repo       ${REPO}`);
+  console.log(`  extension  ${installed}  (built ${new Date(fs.statSync(installed).mtimeMs).toISOString().slice(0, 16).replace('T', ' ')})`);
+
+  // A window left over from an earlier run shares this profile *and* points at a mock that is
+  // gone, which reads as a failed request rather than a stale window.
+  killLaunchedWindow(profile, 0);
+  await sleep(1500);
+  resetProfile(profile);
+
+  const mock = await startMock({
+    fixtureRoot: flags.fixture,
+    log: mockLog,
+    script: flags.script,
+    workspace: REPO,
+    delayMs: flags.delay,
+  });
+  let child = null;
+  try {
+    const extensions = prepareExtensions(path.join(profile, 'extensions'), installed);
+    fs.mkdirSync(path.join(profile, 'User'), { recursive: true });
+    fs.writeFileSync(path.join(profile, 'User', 'settings.json'), `${JSON.stringify(GUI_SETTINGS(mock.url, port), null, 2)}\n`);
+    try {
+      fs.writeFileSync(perfLog, '');
+    } catch {
+      /* the tee creates it too */
+    }
+    console.log(`  mock       ${mock.url}  (script ${flags.script}, ${flags.delay}ms per answer, log ${mockLog})`);
+    console.log(`  extensions ${extensions.target} (${extensions.how})`);
+    console.log(`  window     ${REPO}  (throwaway profile ${profile})`);
+    console.log(`  cards      Sim A = 262144 tokens, Sim B = 1048576 — switching them must move the ctx readout`);
+    console.log('  replies    a thinking block, one read-only tool step per round, then a Summary whose');
+    console.log('             "agreement" line compares the frozen prompt\'s card with the wire model');
+    console.log('\n  launching the window (this takes a few seconds) \u2026');
+
+    child = spawn(
+      code.exe,
+      [code.cli, REPO, `--user-data-dir=${profile}`, `--extensions-dir=${path.join(profile, 'extensions')}`],
+      {
+        env: {
+          ...process.env,
+          ELECTRON_RUN_AS_NODE: '1',
+          SPINNEY_HTTP: '1',
+          SPINNEY_HTTP_PORT: String(port),
+          SPINNEY_HTTP_TOKEN: token,
+          SPINNEY_INSTANCE_ID: 'sim-gui',
+          SPINNEY_PERF_LOG: perfLog,
+          DEEPSEEK_API_KEY: 'sim-dummy-key',
+        },
+        detached: true,
+        stdio: 'ignore',
+      },
+    );
+    child.unref();
+
+    const call = makeClient(port, token);
+    const deadline = Date.now() + flags.readySec * 1000;
+    let health = null;
+    while (Date.now() < deadline) {
+      const res = await call('/health').catch(() => null);
+      if (res && res.status === 200) {
+        health = res.json;
+        break;
+      }
+      await sleep(1500);
+    }
+    if (health) {
+      console.log(`  control    ${health.instanceId} pid=${health.pid} port=${health.port} (the extension is active)`);
+    } else {
+      console.log('  ! the control plane never answered: the window may not have activated the extension.');
+      console.log('    it is still usable for clicking; the extension itself is what is in doubt.');
+    }
+
+    console.log('\n  ---------------------------------------------------------------------------');
+    console.log('  The window is yours. Try, in the chat tab:');
+    console.log('    1. send three short messages (each costs nothing; a chain needs a few turns)');
+    console.log('    2. switch the model dropdown Sim A -> Sim B');
+    console.log('    3. click "Continue with new context" and answer the modal');
+    console.log('    4. the new tree\'s head must show Sim B, and the first reply\'s Summary must say');
+    console.log('       agreement: OK, not MISMATCH');
+    console.log('\n  Ctrl+C here kills the window and the mock.');
+    console.log('  ---------------------------------------------------------------------------');
+
+    // Wait for Ctrl+C. The mock stays up the whole time; every answer it gives is logged to
+    // `mockLog`, one JSON line per request, with the round, the tool and whether a thinking
+    // block was sent.
+    await new Promise((resolve) => {
+      process.once('SIGINT', resolve);
+      process.once('SIGTERM', resolve);
+    });
+    console.log(`\n  mock answered ${mock.stats.requests} request(s) in this window.`);
+    return 0;
+  } catch (err) {
+    return failRun(`the GUI run threw: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    const killed = killLaunchedWindow(profile, child ? child.pid : 0);
+    await mock.close();
+    console.log(`  (window killed${killed.length ? `: pid ${killed.join(', ')}` : ' (no process matched — it had already exited)'})`);
+  }
 }
 
 /**
@@ -1455,12 +1660,15 @@ const USAGE = `sim — the simulation harness (dev-only; never shipped, never in
   node tools/sim/run.mjs --analyse <log>       re-analyse an existing perf log
   node tools/sim/run.mjs --rename-test         does an empty store root adopt from a sibling?
   node tools/sim/run.mjs --big-state           the storm over the real store (copied), big session
+  node tools/sim/run.mjs --gui                 a throwaway window on a mock provider, for clicking
   node tools/sim/run.mjs [options]             the full run in its own throwaway window
 
 Options:
   --fixture <dir>   fixture root (default <tmp>/spinney-sim/workspace)
   --seed <n>        fixture seed (default 20260918)
   --port <n>        control-plane port for the throwaway window (default 8731)
+  --script <name>   --gui only: the mock's script, steps (default), plain or storm
+  --delay <ms>      --gui only: provider latency per answer, so streaming is visible (default 40)
   --ready-timeout <s>  how long to wait for /health (default 120)
   --idle-timeout <s>   how long to wait for the fan-out to settle (default 900)
   -h, --help
@@ -1487,6 +1695,8 @@ async function main(argv) {
     sourceStore: flag('--source-store', ''),
     session: flag('--session', ''),
     extension: flag('--extension', ''),
+    script: flag('--script', 'steps'),
+    delay: Number(flag('--delay', 40)),
   };
   if (argv.includes('--analyse')) {
     const file = flag('--analyse', '');
@@ -1500,6 +1710,7 @@ async function main(argv) {
     return exitCodeFor(analysis);
   }
   if (argv.includes('--selftest')) return selftest(flags);
+  if (argv.includes('--gui')) return guiRun(flags);
   if (argv.includes('--rename-test')) return renameTest(flags);
   if (argv.includes('--big-state')) return bigState(flags);
   return fullRun(flags);

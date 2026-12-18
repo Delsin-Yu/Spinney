@@ -354,7 +354,17 @@ export class ChatPanel {
     const type = (message as { type?: unknown } | null)?.type;
     const op = type === 'tree' || type === 'path' || type === 'reset' ? currentOp() : null;
     const t0 = Date.now();
-    void this.webview.postMessage(message).then(
+    // **When the host let go of it.** The webview measures `Date.now() - sentAt` as it
+    // handles the message, and that difference is the only place the *waiting* is visible:
+    // a handler's own cost is `webview-handler`, but a message can sit in the port for
+    // seconds before its handler starts, and that queue was the whole of the last freeze
+    // (848 streamed messages drained into one 4.4 s frame). Stamped here rather than in
+    // `post`, so the pre-ready hold is not counted as delivery delay.
+    const stamped =
+      message !== null && typeof message === 'object'
+        ? { ...(message as Record<string, unknown>), sentAt: t0 }
+        : message;
+    void this.webview.postMessage(stamped).then(
       () => {
         op?.mark(`deliver-${String(type)}`, `${Date.now() - t0}ms`);
       },

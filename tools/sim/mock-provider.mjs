@@ -4,6 +4,19 @@
  * DEV-ONLY (`.vscodeignore` drops `tools/**`), never runs in CI, no tokens, no real
  * network: it listens on 127.0.0.1 and answers from a fixed script.
  *   node tools/sim/mock-provider.mjs [--port <n>] [--log <file>] [--fixture <dir>] [--delay <ms>]
+ *                                   [--script storm|steps|plain] [--workspace <dir>] [--print-settings]
+ *
+ * THE THREE SCRIPTS (`--script`)
+ *   `storm` (default) — the customer's fan-out; what `tools/sim/run.mjs` drives.
+ *   `steps` — the shape of a real turn, for clicking through the GUI: a fake thinking block, one
+ *             read-only tool per round (`list_dir`, then `read_file`, both filtered against the
+ *             tools the request actually advertises), a step line per round, and a closing
+ *             summary whose `agreement` line compares the card named by the **frozen prompt**
+ *             with the model the request was sent as. A fork under the wrong card shows up as a
+ *             MISMATCH in the transcript, with no log reading.
+ *   `plain` — one short text line per request and no tools at all.
+ *   `--print-settings` prints the provider / two-card JSON that points a window at this endpoint
+ *   (a `mock` provider id, so pasting it into a working profile leaves the built-in row alone).
  *
  * WHAT IT REPRODUCES
  *   The load that produced the customer's symptoms: a session whose main agent runs
@@ -167,16 +180,195 @@ export function chooseReply(body, fixtureRoot) {
   return { round, tool: null, text: 'sim: sub-agent report complete.', note: 'sub closing answer' };
 }
 
+/**
+ * The round of the **current user turn**: assistant messages carrying tool calls since the
+ * last `user` message.
+ *
+ * Stateless on purpose, like `roundIndex`: a fork copies the history above it and a resume
+ * appends to it, and both must start their own plan at 0 rather than inheriting the source
+ * turn's count. Counting from the last user message is what makes that true without the mock
+ * remembering anything.
+ */
+function turnRound(body) {
+  const messages = Array.isArray(body?.messages) ? body.messages : [];
+  let start = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === 'user') {
+      start = i + 1;
+      break;
+    }
+  }
+  let rounds = 0;
+  for (let i = start; i < messages.length; i++) {
+    const message = messages[i];
+    if (message && message.role === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length) rounds++;
+  }
+  return rounds;
+}
+
+/**
+ * The card name the **frozen prompt** carries, quoted out of `messages[0]`.
+ *
+ * This is the point of the `steps` script: the identity line is rendered from
+ * `cardDisplayName(card)` when the epoch was frozen, so echoing it next to the request's own
+ * `model` puts "what the envelope says" and "who is answering" in one visible sentence. A chain
+ * that inherited the wrong frozen setup, or a fork whose copies kept the source tree's card, shows
+ * up as a MISMATCH line in the transcript itself.
+ */
+function identityOf(body) {
+  const system = (Array.isArray(body?.messages) ? body.messages : []).find((m) => m?.role === 'system');
+  const match = /You are currently running on the "(.+?)" model\./.exec(textOf(system?.content));
+  return match ? match[1] : '';
+}
+
+/** The reasoning level the frozen prompt declares, `''` when the level is `none`. */
+function effortOf(body) {
+  const system = (Array.isArray(body?.messages) ? body.messages : []).find((m) => m?.role === 'system');
+  const match = /Your reasoning effort is currently set to "(.+?)"\./.exec(textOf(system?.content));
+  return match ? match[1] : '';
+}
+
+/** The first candidate that exists under `workspace`, or `undefined`. */
+function firstExisting(workspace, candidates) {
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(path.join(workspace, candidate))) return candidate;
+    } catch {
+      /* an unreadable candidate is just a miss */
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The two read-only steps of the GUI script, filtered by **what this request advertises**.
+ *
+ * A request whose `tools` is empty (a session title, a summary completion) or which is given a
+ * tool set without either read-only reader (a compression node, a read-only sub-agent) must not be
+ * answered with a tool call at all, exactly like the storm script's no-tools rule: a tool call the
+ * registry does not hold would come back as an error row instead of a step.
+ */
+function stepPlan(workspace, advertised) {
+  const dir = firstExisting(workspace, ['src/chat', 'src', 'docs', '.']);
+  const file = firstExisting(workspace, ['README.md', 'package.json', 'AGENTS.md', 'tools/sim/mock-provider.mjs']);
+  const plan = [];
+  if (dir !== undefined && advertised.has('list_dir')) {
+    plan.push({
+      tool: { name: 'list_dir', args: { path: dir } },
+      summary: `listing \`${dir}\``,
+      note: `list the entries of ${dir}`,
+    });
+  }
+  if (file !== undefined && advertised.has('read_file')) {
+    plan.push({
+      tool: { name: 'read_file', args: { path: file, endLine: 12 } },
+      summary: `reading the first 12 lines of \`${file}\``,
+      note: `read the head of ${file}`,
+    });
+  }
+  return plan;
+}
+
+/** The final message of a `steps` turn: what answered, and whether the two identities agree. */
+function stepsSummary(wireModel, identity, effort, steps) {
+  const agree = identity !== '' && identity.includes(wireModel);
+  const verdict = identity === ''
+    ? 'no identity line — the request carried no frozen prompt'
+    : agree
+      ? 'OK — the frozen prompt names the model this request was sent as'
+      : `MISMATCH — the frozen prompt says "${identity}", this request was sent as "${wireModel}"`;
+  return [
+    '## Summary',
+    '',
+    `- wire model: \`${wireModel}\``,
+    `- frozen prompt identity: ${identity === '' ? '(none)' : `\`${identity}\``}`,
+    `- reasoning effort: ${effort === '' ? '`none`' : `\`${effort}\``}`,
+    `- tool steps: ${steps}`,
+    `- agreement: ${verdict}`,
+    '',
+    'Nothing here cost anything: the answer is the local mock provider\'s.',
+  ].join('\n');
+}
+
+/**
+ * The `steps` script: a thinking block, one read-only tool per round with a step line, then a
+ * final summary — the shape a real model's turn has, so the card's thought, its step rows and its
+ * closing markdown are all exercised.
+ */
+export function stepsReply(body, opts = {}) {
+  const wireModel = String(body?.model || SIM_MODEL);
+  const identity = identityOf(body);
+  const effort = effortOf(body);
+  const advertised = new Set(toolNames(body));
+  const round = turnRound(body);
+  const workspace = opts.workspace || process.cwd();
+  const plan = stepPlan(workspace, advertised);
+  if (plan.length === 0) {
+    return {
+      round,
+      tool: null,
+      thinking: '',
+      text: stepsSummary(wireModel, identity, effort, 0),
+      note: 'no readable tool advertised — one plain answer, so the turn ends',
+    };
+  }
+  const step = plan[round];
+  if (step) {
+    return {
+      round,
+      tool: step.tool,
+      thinking:
+        `This request names the model "${wireModel}" and its frozen prompt says "${identity || '(nothing)'}". ` +
+        `Step ${round + 1} of ${plan.length}: ${step.note}, which is the cheapest real thing to do here.`,
+      text: `**Step ${round + 1}/${plan.length}** — ${step.summary}.\n\n`,
+      note: step.note,
+    };
+  }
+  return {
+    round,
+    tool: null,
+    thinking: `Both steps came back. Nothing else needs reading, so I will report and stop.`,
+    text: stepsSummary(wireModel, identity, effort, plan.length),
+    note: 'closing summary',
+  };
+}
+
+/** The `plain` script: no tools, no thinking, one short line per request. */
+export function plainReply(body, seq) {
+  const wireModel = String(body?.model || SIM_MODEL);
+  const identity = identityOf(body);
+  const agree = identity === '' ? 'no identity' : identity.includes(wireModel) ? 'identity ok' : `identity MISMATCH (${identity})`;
+  return {
+    round: turnRound(body),
+    tool: null,
+    thinking: '',
+    text: `[${wireModel}] ok #${seq} — ${agree}`,
+    note: 'plain answer',
+  };
+}
+
 function sseChunks(reply, model, seq) {
   const base = { id: `sim-${seq}`, object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model };
   const chunks = [{ ...base, choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }] }];
-  if (!reply.tool) {
-    const text = reply.text || 'sim: ok';
-    const half = Math.max(1, Math.floor(text.length / 2));
-    for (const piece of [text.slice(0, half), text.slice(half)].filter(Boolean)) {
+  // The fake thinking block, in pieces: the webview renders `reasoning_content` deltas as the
+  // thought above the answer, so this is what exercises that view without a reasoner model.
+  if (reply.thinking) {
+    const text = String(reply.thinking);
+    const third = Math.max(1, Math.floor(text.length / 3));
+    for (const piece of [text.slice(0, third), text.slice(third, third * 2), text.slice(third * 2)].filter(Boolean)) {
+      chunks.push({ ...base, choices: [{ index: 0, delta: { reasoning_content: piece }, finish_reason: null }] });
+    }
+  }
+  // The answer text first, then the call: a round that does both is what the `steps` script is
+  // for (a step line **and** the tool it announces), while the storm's tool rounds carry no text.
+  const answer = reply.text || (reply.tool ? '' : 'sim: ok');
+  if (answer) {
+    const half = Math.max(1, Math.floor(answer.length / 2));
+    for (const piece of [answer.slice(0, half), answer.slice(half)].filter(Boolean)) {
       chunks.push({ ...base, choices: [{ index: 0, delta: { content: piece }, finish_reason: null }] });
     }
-  } else {
+  }
+  if (reply.tool) {
     const args = JSON.stringify(reply.tool.args);
     // The client accumulates by index: the name arrives once, the arguments in pieces.
     chunks.push({
@@ -200,7 +392,10 @@ function sseChunks(reply, model, seq) {
 }
 
 function jsonBody(reply, model, seq) {
-  const message = { role: 'assistant', content: reply.tool ? null : reply.text || 'sim: ok' };
+  const message = { role: 'assistant', content: reply.text || (reply.tool ? null : 'sim: ok') };
+  if (reply.thinking) {
+    message.reasoning_content = String(reply.thinking);
+  }
   if (reply.tool) {
     message.tool_calls = [{ id: `sim_call_${seq}`, type: 'function', function: { name: reply.tool.name, arguments: JSON.stringify(reply.tool.args) } }];
   }
@@ -223,6 +418,12 @@ export async function startMock(options = {}) {
   const logFile = path.resolve(options.log || path.join(process.cwd(), '.spinney', 'sim', 'mock-requests.jsonl'));
   const fixtureRoot = options.fixtureRoot || path.join(process.cwd(), '.spinney', 'sim', 'workspace');
   const delayMs = Number(options.delayMs) || 0;
+  // Which script answers a chat request: `storm` (the customer's fan-out, the default this
+  // harness was built for), `steps` (thinking + read-only tool steps + a summary, for clicking
+  // through the GUI) or `plain` (one text line, no tools at all).
+  const script = options.script === 'steps' || options.script === 'plain' ? options.script : 'storm';
+  /** Where the `steps` script looks for a directory and a file to name: the window's own root. */
+  const workspace = path.resolve(options.workspace || process.cwd());
   fs.mkdirSync(path.dirname(logFile), { recursive: true });
   try {
     fs.writeFileSync(logFile, '');
@@ -230,7 +431,7 @@ export async function startMock(options = {}) {
     /* append-only is fine too */
   }
 
-  const stats = { requests: 0, peakConcurrency: 0, authSeen: false, authMissing: 0, streamed: 0, sync: 0, aborted: 0, byTool: {}, toolCalls: {} };
+  const stats = { requests: 0, peakConcurrency: 0, authSeen: false, authMissing: 0, streamed: 0, sync: 0, aborted: 0, byTool: {}, toolCalls: {}, script };
   let inflight = 0;
   let seq = 0;
 
@@ -305,9 +506,16 @@ export async function startMock(options = {}) {
       return;
     }
     if (req.method === 'POST' && url.endsWith('/chat/completions')) {
-      const reply = chooseReply(body, fixtureRoot);
+      const reply =
+        script === 'storm'
+          ? chooseReply(body, fixtureRoot)
+          : script === 'steps'
+            ? stepsReply(body, { workspace })
+            : plainReply(body, entry.seq);
+      entry.script = script;
       entry.round = reply.round;
       entry.note = reply.note;
+      entry.thinking = Boolean(reply.thinking);
       entry.stream = body.stream === true;
       entry.tool = reply.tool ? reply.tool.name : null;
       if (reply.tool) {
@@ -386,15 +594,38 @@ if (isMain) {
     return at >= 0 && argv[at + 1] ? argv[at + 1] : fallback;
   };
   if (argv.includes('-h') || argv.includes('--help')) {
-    console.log('usage: node tools/sim/mock-provider.mjs [--port <n>] [--log <file>] [--fixture <dir>] [--delay <ms>]');
+    console.log(
+      'usage: node tools/sim/mock-provider.mjs [--port <n>] [--log <file>] [--fixture <dir>] [--delay <ms>]\n' +
+        '                                   [--script storm|steps|plain] [--workspace <dir>] [--print-settings]',
+    );
   } else {
     const mock = await startMock({
       port: flag('--port', 0),
       log: flag('--log', undefined),
       fixtureRoot: flag('--fixture', undefined),
       delayMs: flag('--delay', 0),
+      script: flag('--script', 'storm'),
+      workspace: flag('--workspace', process.cwd()),
     });
-    console.log(`mock-provider: ${mock.url} (log ${mock.logFile})`);
+    if (argv.includes('--print-settings')) {
+      // Exactly what a window needs to talk to this endpoint, with its real URL, as **valid
+      // JSON** (a settings.json paste, not an inspection dump): a new provider id (`mock`), so
+      // pasting it into a working profile never re-points the built-in row, and two cards whose
+      // context windows differ so the ctx readout moves between them.
+      const settings = {
+        'spinney.providers': {
+          mock: { name: 'Mock', baseUrl: mock.url, balance: 'none', sessionHeader: 'none', concurrency: 0 },
+        },
+        'spinney.modelCards': {
+          'mock-a': { name: 'Mock A', providerId: 'mock', oaiModel: 'mock-a', contextWindow: 262144, defaultEffort: 'medium' },
+          'mock-b': { name: 'Mock B', providerId: 'mock', oaiModel: 'mock-b', contextWindow: 1048576, defaultEffort: 'medium' },
+        },
+        'spinney.model': 'mock-a',
+      };
+      console.log(JSON.stringify(settings, null, 2));
+      console.log('\n(set any API key for the "Mock" provider: Spinney: Set API Key — the value is never checked)');
+    }
+    console.log(`mock-provider: ${mock.url} (script ${flag('--script', 'storm')}, log ${mock.logFile})`);
     const stop = () => {
       void mock.close().then(() => process.exit(0));
     };

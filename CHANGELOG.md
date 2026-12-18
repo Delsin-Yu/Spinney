@@ -7,8 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The stream that outran the renderer is now measurable.** Three diagnostics answers, all
+  silent unless something is wrong: `webview-stream-stats` (once per 10 s while two or more
+  nodes stream: messages handled, their total/p50/p90/max handler cost, and the
+  post-to-handle delay, which is the port queue itself and was invisible before),
+  `webview-stall-tail` (the last 64 host messages, oldest first, with the cost and the delay
+  each one came through, written when the frame sampler catches a real gap), and the message
+  time stamp the delay is computed from (`sentAt`, stamped in `ChatPanel.send`). The
+  `webview-handler` line now names where a slow message landed (`nodeId`, `cardKind`, the
+  card's element count, its item count) and `stream-flush` carries the concurrency that
+  divides it (`runs=`, `msg=`). Read them in `docs/agents/invariants/streaming-perf.md`.
+
 ### Fixed
 
+- **A parallel sub-agent spawn no longer freezes the window.** The sub-agent event path was
+  the one streaming path that posted a message per provider delta; a main turn's stream has
+  always been coalesced into one message per 50 ms (`flushStreamDeltas`). Three parallel
+  sub-agents therefore pushed **200–490** messages a second into one webview, each writing
+  into a card of 9–10 k elements at ~40 ms apiece, so the renderer spent 96 % of one 14.5 s
+  window handling stream messages, the port queue grew to 7.8 s, and the window stopped
+  answering for 4–6 s. They now buffer per node for that same window
+  (`Runtime.queueSubStream`): the same text reaches the same rows, 20–50 times less often,
+  and `toolStart`, `usage` and every way a run can end settle the buffer first so nothing
+  lands in the wrong order or gets lost.
+
+- **A fork starts the new tree on the setup it was forked under.** `forkTree` re-froze the
+  copied chain's envelopes with the live card and then left every other copied node's own
+  `model` / `effort` at the value the **source** tree was built with. A node's own card wins
+  over an ancestor's (`cardIdForNode`), so a fork taken from a node deeper than the chain's
+  first turn showed the previous model in the dropdown and sized the ctx indicator for it,
+  the composer reported a drift against an envelope it had just frozen (so it offered the
+  new-context entry again, one click after the fork), and a ▶ Continue on the new head ran
+  on the old card while that head's own chain sent the new one. Every copy now records the
+  live card and level — the setup its messages were materialised for and its envelopes were
+  frozen with — so the two readouts of one node can no longer disagree.
 - **A finished turn no longer opens a picker over the composer.** Each borrowed task now
   carries a per-turn serial in its definition, and the contribution **declares** the
   definition's properties. A task's identity is not its name: VS Code builds it as

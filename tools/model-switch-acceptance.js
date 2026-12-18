@@ -373,6 +373,39 @@ const nodeCard = (rt, id) => rt.session.nodes[id] && rt.session.nodes[id].model;
     ok('  … the copied image becomes a placeholder when its bytes are unreachable', placeholder);
   }
 
+  console.log('-- a fork\'s copies read the live setup, not the old tree\'s card --');
+  {
+    // `cardIdForNode` prefers a node's own `model`, and every copy used to keep the source
+    // node's: a fork taken from a node **deeper than the chain's first turn** showed the
+    // previous card in the dropdown (and in the ctx indicator), reported a phantom drift
+    // against the envelope it had just frozen, and let ▶ Continue on the new head run on
+    // the card the old tree was built with.
+    rt.handleCheckout('glm'); // its own card is GLM
+    rt.setModel(OTHER); // the pick the fork is asked to carry into the new tree
+    const carried = rt.forkTree('glm');
+    ok('the forked head reports the live card', !!carried && rt.model === OTHER, String(rt.model));
+    ok('  … because the copy records it', !!carried && nodeCard(rt, carried.tipId) === OTHER, String(carried && nodeCard(rt, carried.tipId)));
+    ok('  … and its chain was frozen with it', !!carried && rt.session.nodes[carried.rootId].epoch?.cardId === OTHER);
+    ok('  … so there is no phantom drift', !rt.hasSetupDrift());
+    // Every copy, not only the checked-out one: clicking into the middle of the new tree has
+    // to show the same setup as its head, or the dropdown describes a tree it is not on.
+    const stale = !!carried
+      ? T.branchIds(rt.session, carried.rootId)
+          .map((id) => rt.session.nodes[id])
+          .filter((n) => !!n)
+          .find((n) => n.model !== OTHER || !M.effortsFor(M.cardById(OTHER)).includes(n.effort))
+      : undefined;
+    ok('  … every copied node, not just the head', !stale, stale && `${stale.id}:${stale.model}/${stale.effort}`);
+    // ▶ Continue on the new head is a turn on the new tree, so it must ask for the live card.
+    const resumed = !!carried && (await rt.continueFrom(carried.tipId));
+    const done = resumed ? await settle(rt) : false;
+    ok(
+      '▶ Continue on the forked head asks for the live wire model',
+      resumed && done && latestRequest().model === 'other-wire',
+      latestRequest() && latestRequest().model,
+    );
+  }
+
   console.log('-- the level is per node too --');
   {
     // `other-card` offers only none/low; a node running on it must not keep a level

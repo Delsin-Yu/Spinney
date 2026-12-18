@@ -401,6 +401,18 @@ runs: the three run types, the promotion, and the tools that read the id).
   with `jpegEntropy.ts` / `jpegReconstruct.ts` behind its seam) against the **same PIL
   oracle** (baseline sequential only): the expected pixels are committed beside each
   fixture, so PIL is not needed at guard time. Needs `out/` (`npm run compile` first).
+- `tools/substream-acceptance.js` (dev-only) — **a sub-agent's stream is coalesced**. The
+  sub-agent event path used to post one `delta` per provider delta while a main turn's stream
+  was coalesced to ~12 messages a second, so three parallel sub-agents pushed 200–490 messages
+  a second into one webview, saturated its renderer (`webview-stream-stats msg=4259
+  handle=11242 ms=11941 backlog=2585/3212/3277`, cards of 9–10 k elements at 40 ms a delta)
+  and froze the window. The script stubs `vscode`, drives the real
+  `SessionRuntime.handleSubAgentEvent`, and pins: 100 deltas inside one 50 ms window produce
+  **one** `delta` carrying all 100 characters and **one** assistant item; text and reasoning in
+  one window produce two messages with the text first; a `toolStart` and a `usage` each settle
+  the buffer first, so their message and their item land last; `done` / `interrupted` / `error`
+  flush the tail without waiting for the timer and then drop the buffer; two sub-agents never
+  share one. Needs `out/` (`npm run compile` first).
 
 `tools/exec-cwd-acceptance.js` and the three scripts listed after it above
 (`shell-argv-acceptance.js` / `exec-kill-acceptance.js` / `exec-runtime-acceptance.js`)
@@ -695,6 +707,30 @@ value, a clean log passes, and an absent measurement is a WARN rather than a sil
   cannot be run in the developer's own window without taking that very conversation off screen
   if the adoption failed, so it runs in the throwaway one and is repeatable.
 - `node tools/sim/run.mjs --analyse <log>` — re-analyse an existing perf log.
+- `node tools/sim/run.mjs --gui` — the same throwaway window, pointed at the mock, **for a
+  human to click**. Nothing is driven and nothing is asserted: a UI behaviour (a dropdown, a
+  drift line, the ctx readout) is only honestly verifiable by clicking it, and clicking it
+  against a real provider costs tokens. Two cards whose context windows differ (`Sim A` 262144,
+  `Sim B` 1048576) so the indicator must move when the dropdown does; Ctrl+C kills the window
+  and the mock, and the profile keeps the developer's own settings, `spinney.model` and sessions
+  untouched (the store lock lives under the profile's own storage root).
+- `powershell -File tools/sim/launch.ps1` — the same `--gui` run as one command (it finds the
+  repo, checks `node`, and forwards `-Script` / `-Port` / `-Delay`). `-MockOnly` starts just the
+  endpoint and prints the provider / two-card JSON to paste into a window you already have; that
+  window needs any API key for the `Mock` provider, because `ApiClient` refuses every request
+  without one and the value is never checked.
+
+**The mock's three scripts** (`mock-provider.mjs`, `--script`): `storm` (the customer's fan-out,
+what the full run drives), `steps` (the shape of a real turn for clicking: a fake
+`reasoning_content` block, one read-only tool call per round — `list_dir`, then `read_file`,
+filtered against the tools the request actually advertises, so a title or compression request is
+never answered with a call the registry does not hold — a step line per round, and a closing
+summary), and `plain` (one text line, no tools). The `steps` script's summary carries an
+`agreement` line: it quotes the card name out of the **frozen prompt** (`messages[0]`'s identity
+line) beside the model the request was sent as, so a chain whose envelope and dropdown disagree
+reads as `MISMATCH` in the transcript itself, with no log reading. A round is counted from the
+last `user` message, so a fork (which copies the history above it) and a resume (which appends to
+it) each start their own plan at 0.
 
 **Two readings for one metric.** `persist-queued` is what the host *pays* (a payload build —
 3 ms since the store replaced the single Memento row); `persist-done` is the write *queue*'s

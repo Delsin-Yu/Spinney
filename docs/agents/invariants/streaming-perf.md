@@ -489,7 +489,13 @@ Two probes catch what a single op cannot express:
   either while a switch paints or while a turn streams. Both thresholds live at the
   top of `media/main.js`'s perf block; a hidden window is skipped (throttling is not
   a stutter). The probes are diagnostics only and swallow their own errors — they may
-  never affect the UI, and never swallow a handler's own exception.
+  never affect the UI, and never swallow a handler's own exception. A message that
+  carried a `nodeId` also reports where it landed (`nodeId=`, `cardKind=`, `card=` = that
+  card's element count, `items=`), because 42 ms is either the message's own price or
+  the size of the card it landed in, and only the count tells the two apart. The walk
+  that counts the elements happens on the slow path only. The field is `cardKind=`, never
+  `kind=`: `perfPost` merges its fields over `{ type, kind }`, so that name would replace
+  the report's own kind and rename the line to `webview-agent`.
 - **`[perf] lag blocked <ms> (n late ticks)`** — the host's event loop was blocked
   (`startLagWatch`, 250 ms interval, reports a lag over 120 ms). This is the half no
   `perf()` line can write while it happens: a `persist-done` line is *late* exactly
@@ -1049,6 +1055,68 @@ caret in the composer and none when the user had already clicked elsewhere) and
 `webview-resize` (one per half second while a panel is being dragged),
 and all of them are only written for a change. The per-session volume stays in the low
 hundreds of lines a day, the same order as the op trace it can be read next to.
+
+### The stream that outran the renderer: `stream-stats` and `stall-tail`
+
+`webview-handler` says what a message cost **when its handler ran**. It cannot say how long
+that message waited for a handler to be free, and that difference is the whole of the
+2026-12-02 freeze. Four parallel sub-agents streamed into one tab whose `dom` had reached
+47,755 (three agent cards at 8,103 / 8,468 / 10,118 elements); the handlers cost 40–55 ms
+each (`webview-handler message=thinkingDelta ms=42` × 352) while the host kept posting ~18
+stream messages a second, so the port queue grew until it drained in one frame — a single
+`gesture=wheel` line recorded `ms=4404 … render=4402@1 mutations=19686
+host=thinkingDelta:848,toolCallDelta:37,…`. The window manager asked "not responding" while
+the extension host was healthy the whole time. Two reports close that hole, and **both stay
+silent while one node streams**, which is the ordinary case:
+
+- **`[perf] webview-stream-stats`** — once per 10 s window (`STREAM_STATS_WINDOW_MS`) while
+  **at least two nodes** stream (`STREAM_STATS_MIN_NODES`): `ms=` (the window it actually
+  covered), `nodes=`, `msg=` (messages handled), `handle=` (their total handler cost) with
+  `p50=` / `p90=` / `max=`, `backlog=p50/p90/max` (post-to-handle delay, in ms), `drops=`,
+  `dom=`, `cards=`. `handle` near the window length means the renderer spent the window on
+  stream messages; `backlog` climbing means the tab is losing the race and a freeze is next.
+  Percentiles are nearest-rank over the newest 256 samples of the window
+  (`LATENCY_SAMPLE_SIZE`), and `p90` above `p50` by an order of magnitude is the signature of
+  one card growing under a burst.
+- **`[perf] webview-stall-tail`** — one summary line (`reason=`, `gap=`, `entries=`,
+  `types=type:count,…`), then one line per message, oldest first (`i=`, `age=`, `msg=`,
+  `node=`, `handle=`, `lag=`, `chars=`): the last 64 host messages (`STREAM_TAIL_SIZE`) as
+  they were when the frame sampler found a gap of 3 s or more. `age=` counts back from the
+  dump, `lag=` is the wait that one message had in the port, and the message type is `msg=`
+  because a field called `type` would be merged over the report's own type by `perfPost`.
+  The ring is emptied by the dump,
+  so one freeze is one dump, and a tab that keeps stalling repeats at most once per
+  `STALE_REPEAT_MS` (10 s). A message with no stamp reports `lag=none` rather than `0`.
+
+**`sentAt` is what makes `lag=` possible, and it is stamped in exactly one place**:
+`ChatPanel.send`, i.e. the moment the host hands a message to the port (`{ ...message,
+sentAt: Date.now() }` — a fresh object, never a mutation, because one shape can be posted to
+two panels). Stampings in `post()` would count the pre-ready hold as delivery delay, which
+it is not.
+
+**`stream-flush` gained the concurrency that divides it**: `runs=` (the peak `runs.size` over
+the window, kept as a peak for the same reason `workPeek()` keeps one) and `msg=` (the
+messages those flushes actually posted, next to `n=` = the flushes themselves). Four
+sub-agents flushing every 50 ms is `n=4×` per 2 s, and nothing in the line used to say so.
+
+**Cost:** counters, two fixed-size sample rings and one 64-entry ring of small objects, all
+on the message path; the stats line exists only in the parallel case, the tail only after a
+stall, and a healthy single-node turn writes neither.
+
+**What those three numbers found, and what was changed.** The 2026-12-02 trace (session
+`mx6b8t6q72207y`, three nodes streaming) showed the host's own coalesced main stream at ~12
+messages a second (`stream-flush runs=1 n=30 window=2006ms`) while the webview was handling
+2 189 → 4 924 messages per 10 s window, 96 % of one 14.5 s window spent in stream handlers
+(`handle=13997 ms=14574`), a port queue at 4–6 s (`backlog=4281/5687/6191`) and a slow
+handler attributed to a card of 10 492 elements (`message=delta ms=41 cardKind=agent
+card=10492`). The source was the **sub-agent** event path: it was the one streaming path that
+posted a message per provider delta (`handleSubAgentEvent`, `streamDelta` / `reasoningDelta`).
+It now coalesces through `Runtime.queueSubStream` into one message per `STREAM_FLUSH_MS` per
+node, the same 50 ms window `flushStreamDeltas` uses; text and reasoning are committed in the
+main path's order, `toolStart` and `usage` settle the buffer first (so their message and their
+item land last), and `endSubStream` flushes the tail on every way a run can end. **No path may
+post one message per provider delta** — the two coalesced paths are the contract, and
+`tools/substream-acceptance.js` pins the sub-agent one (100 deltas → one message).
 
 ### Sending the log to someone else: the diagnostics log
 
