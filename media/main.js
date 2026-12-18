@@ -8071,10 +8071,15 @@ function addBackgroundNotice(item) {
   function createNodeCard(id, meta) {
     const card = el('div', 'node');
     card.dataset.id = id;
-    // A persisted custom size (from a previous drag-resize) wins over the CSS default.
+    // A persisted custom size (from a previous drag-resize) wins over the CSS default —
+    // both the width and the **fixed expanded height**, which an expanded card now has
+    // (`--node-expanded-h`, inline here for a dragged card).
     if (meta.size && meta.size.w && meta.size.h) {
       card.style.width = meta.size.w + 'px';
       card.style.maxHeight = meta.size.h + 'px';
+      if (typeof card.style.setProperty === 'function') {
+        card.style.setProperty('--node-expanded-h', meta.size.h + 'px');
+      }
     }
     const head = el('div', 'node-head');
     const title = el('span', 'node-title', meta.title || tr('(no title)'));
@@ -10505,6 +10510,10 @@ function relayout() {
       }
     }
     setActiveLeaf(treeActiveId);
+    // A rebuilt card starts without `.live`; the set says which cards are streaming, and
+    // the class goes back on before the layout pass that measures them (a live card is
+    // the fixed-height one, `.node.expanded.live`).
+    syncLiveCards();
     if (Object.keys(nodeEls).length === 0) {
       showComposerCard();
     } else {
@@ -10634,6 +10643,9 @@ function relayout() {
       }
     }
     setActiveLeaf(treeActiveId);
+    // Same as `renderTree`: a path render builds cards too, so the live set is applied
+    // before the layout pass that measures them.
+    syncLiveCards();
     if (Object.keys(nodeEls).length === 0) {
       showComposerCard();
     } else {
@@ -10955,6 +10967,11 @@ function relayout() {
     if (!card) return;
     card.style.width = target.w + 'px';
     card.style.maxHeight = target.h + 'px';
+    // The expanded card's height is fixed (`--node-expanded-h`): the drag is what sets it
+    // for this card from now on, so the inline override carries the dragged height.
+    if (typeof card.style.setProperty === 'function') {
+      card.style.setProperty('--node-expanded-h', target.h + 'px');
+    }
     if (treeNodes[id]) treeNodes[id].size = { w: target.w, h: target.h };
     // Collision resolution runs once, on mouse-up.
     relayout();
@@ -12286,6 +12303,10 @@ function relayout() {
     if (!text && pendingAttachments.length === 0) return;
     setFollow(true);
     vscode.postMessage({ type: 'userMessage', text, attachments: pendingAttachments });
+    // A send keeps the user in the composer: the caret goes back into the input even when
+    // it was the mouse that pressed Send, so the new node's composer is ready for the
+    // next keystroke (or for a steer).
+    keepComposerCaret();
     // The composer is *not* cleared here (§4.4): a send that the host refuses must not
     // have eaten the user's text. The host clears the box — attachments and all — with
     // `composerClear` once it really took the message.
@@ -12305,6 +12326,8 @@ function relayout() {
     if (!text && pendingAttachments.length === 0) return;
     setFollow(true);
     vscode.postMessage({ type: 'steer', text, attachments: pendingAttachments });
+    // Same as a send: the caret stays in the box, ready for another interjection.
+    keepComposerCaret();
   }
 
   /**
@@ -13050,6 +13073,28 @@ function relayout() {
    * Without a nodeId the legacy shape is replayed verbatim: the view focus
    * container, all live tool cards, and the session-level busy flag.
    */
+  /**
+   * A **live** card (its turn is streaming: `runningNodes`, the same set the composer
+   * reads for Send/Stop) wears `.live` and is fixed at `--node-expanded-h`: the log grows
+   * and the thinking row opens and folds, and the composer at the card's bottom (the Stop
+   * button) must not travel with every one of those changes. When the turn ends — done,
+   * stopped, an error — the class goes and the card shrinks back to its content, one
+   * change at the end instead of many during it.
+   */
+  function syncLiveCards() {
+    let changed = false;
+    for (const id in nodeEls) {
+      const card = nodeEls[id];
+      if (!card || !card.classList) continue;
+      const live = runningNodes.has(id);
+      if (card.classList.contains('live') === live) continue;
+      card.classList.toggle('live', live);
+      changed = true;
+    }
+    if (changed) scheduleLayout();
+    return changed;
+  }
+
   function endRun(msg, extra) {
     const nodeId = msg.nodeId;
     if (nodeId) {
@@ -13070,6 +13115,9 @@ function relayout() {
       if (extra) extra();
       setBusy(false);
     }
+    // The turn is over: the card gives its live height back and shrinks to its content
+    // (see `syncLiveCards`).
+    syncLiveCards();
     updateComposerButtons();
     if (!nodeId || nodeId === treeActiveId) setActiveScrollLock(false);
     // The very last step of a finished turn, and only now: `runningNodes` no longer has
@@ -13809,6 +13857,9 @@ function relayout() {
         // refuses every turn there, so the composer says so up front instead of letting a
         // send fail. A host that predates the flag sends nothing: not read-only.
         readOnly = msg.readOnly === true;
+        // The live card's fixed height follows the same set (`syncLiveCards`): a run that
+        // started pins its card, a run that ended gives the height back.
+        syncLiveCards();
         updateComposerButtons();
         setBusy(msg.busy);
         setStatus(msg.status);
@@ -14106,6 +14157,20 @@ function relayout() {
   let composerSel = null;               // the last caret, `{ start, end }`, for a restore
   let composerBlurAt = 0;               // `perfNow()` of the last `focusout` (0 = never)
   let composerLadder = null;            // the restore sequence in flight, if any
+  /**
+   * How long after a press or a key a `focusout` still counts as the user moving the
+   * caret. A `focusout` with no gesture behind it and no `relatedTarget` is the platform
+   * taking the focus for the webview frame (a window return, the frame focus), not the
+   * user leaving the composer — `onComposerFocusOut` reads this to tell the two apart.
+   */
+  const COMPOSER_GESTURE_WINDOW_MS = 600;
+  let composerGestureAt = Number.NEGATIVE_INFINITY;
+  /**
+   * One `focusout` reaches two listeners (`#input` and `#composer`, the event bubbles):
+   * the event object itself is what tells the second call apart, so a single blur is
+   * one report and one sequence.
+   */
+  const composerFocusEventsSeen = typeof WeakSet === 'function' ? new WeakSet() : null;
 
   /**
    * The restore policy, in one place and deliberately DOM-free: the caret goes back only
@@ -14245,6 +14310,11 @@ function relayout() {
     const ladder = {
       reason: reason || 'n/a',
       retries: 0,
+      // The first attempt of every sequence calls `focus()` even when the DOM still names
+      // `#input`: `activeElement === inputEl` does not prove the webview **frame** has the
+      // focus the platform handed back (`retries=0` in the log used to be a sequence that
+      // did nothing at all).
+      forced: false,
       deadline: perfNow() + COMPOSER_FOCUS_DEADLINE_MS,
       timer: null,
     };
@@ -14271,7 +14341,8 @@ function relayout() {
         });
         return;
       }
-      if (!composerHasFocus()) {
+      if (!composerHasFocus() || !ladder.forced) {
+        ladder.forced = true;
         ladder.retries++;
         focusComposerInput();
       }
@@ -14320,29 +14391,62 @@ function relayout() {
   }
 
   /**
-   * The caret left `#input`. Two different events wear the same name:
+   * The caret left `#input`. Three different events wear the same name:
    *
-   *   * `document.hasFocus()` is true — the user clicked inside this document, so the caret
-   *     stays where it landed and the intent is over;
-   *   * it is false — the **window** went away, or the platform's frame focus reset this
-   *     document. The user did nothing, so the intent stands and the ladder is armed: if
-   *     the document gets its focus back within a second, the caret goes back.
+   *   * `document.hasFocus()` is false — the **window** went away. The user did nothing,
+   *     so the intent stands; the return paths (`viewState.focused`, the inner window's
+   *     own `focus`, a visibility change) restore the caret when it comes back. A ladder
+   *     armed here could only tick at nothing, and `focus()` does nothing while the
+   *     document has no focus;
+   *   * it is true and the move has a **cause in this document** — a press or a key just
+   *     happened, or the focus moved to a named element (`relatedTarget`). The user moved
+   *     the caret, so it stays where it landed and the intent is over. Nothing needs a
+   *     line: a dock a user clicks in and out of all day would be the noisiest thing in
+   *     the log;
+   *   * it is true and there is **no cause** — the platform re-took the focus for the
+   *     webview frame (`WebviewEditor.focus()` on a window return fires exactly this
+   *     `focusout`). The user left nothing on purpose, so the intent stands and the
+   *     restore is armed. Reading this one as a click was the bug that lost the caret
+   *     for good: the window return then found its own intent gone and silently refused.
    */
   function onComposerFocusOut(event) {
     const target = event ? event.target : null;
     if (target !== inputEl) return;
+    if (event && typeof event === 'object' && composerFocusEventsSeen) {
+      if (composerFocusEventsSeen.has(event)) return;
+      composerFocusEventsSeen.add(event);
+    }
     composerSel = composerSelection();
     composerBlurAt = perfNow();
     const hasFocus = typeof document.hasFocus === 'function' ? !!document.hasFocus() : true;
-    if (hasFocus) {
-      // The user clicked inside this document: the caret stays where it landed. Nothing
-      // happened that needs a line — a dock a user clicks in and out of all day would
-      // otherwise be the noisiest thing in the log.
+    if (!hasFocus) {
+      postComposerFocusDiag('blur', { relatedTarget: describeFocusTarget(event && event.relatedTarget) });
+      return;
+    }
+    const related = event && event.relatedTarget ? event.relatedTarget : null;
+    const gesture = perfNow() - composerGestureAt <= COMPOSER_GESTURE_WINDOW_MS;
+    if (gesture || related) {
       composerHadFocus = false;
       return;
     }
-    postComposerFocusDiag('blur', { relatedTarget: describeFocusTarget(event && event.relatedTarget) });
+    postComposerFocusDiag('platform', { relatedTarget: 'none' });
     restoreComposerFocus('blur');
+  }
+
+  /**
+   * The user just sent (or steered) from the composer: keep the caret there. A press on
+   * the Send button is a gesture inside the document, so the `focusout` it causes clears
+   * the intent (`onComposerFocusIn` on a non-input target) and the new node's composer
+   * would come up unfocused. This puts the caret back into the input at once, and
+   * `mountComposer` carries that intent onto the new card when the view moves there.
+   */
+  function keepComposerCaret() {
+    composerHadFocus = true;
+    if (document.activeElement !== inputEl) {
+      focusComposerInput();
+      return;
+    }
+    composerSel = composerSelection();
   }
 
   /**
@@ -14399,6 +14503,19 @@ function relayout() {
   }
 
   // ---- Input handlers ----
+  /**
+   * The **Stop** action: the union kill of the checked-out node (the Stop button and
+   * `Ctrl+Shift+C`, which stops whatever the box holds — with text in the box the button
+   * is Steer and Enter is the steer, so the hotkey is the one way to Stop without
+   * emptying the box or chasing a button while a card is laying out). A null focus (no
+   * node) means "stop everything in this session", the same as the button.
+   */
+  function requestStop() {
+    if (readOnly) return;
+    setStatus(tr('Stopping…'));
+    // Stop only the view focus node's run (spec §3.2): other nodes stay running.
+    vscode.postMessage({ type: 'stop', nodeId: treeActiveId });
+  }
   sendBtn.addEventListener('click', send);
   newContextBtn.addEventListener('click', () => newContextTurn('fork'));
   compressBtn.addEventListener('click', () => newContextTurn('compression'));
@@ -14409,11 +14526,24 @@ function relayout() {
       steer();
       return;
     }
-    setStatus(tr('Stopping…'));
-    // Stop only the view focus node's run (spec §3.2): other nodes stay running.
-    // A null focus (no node) means "stop everything in this session".
-    vscode.postMessage({ type: 'stop', nodeId: treeActiveId });
+    requestStop();
   });
+  // `Ctrl+Shift+C` is Stop, always. Capture phase, because the composer's textarea would
+  // otherwise see the key first; a key pressed in a webview never reaches the workbench,
+  // so this is the only place a global hotkey for the turn can live (`Ctrl+F` is the
+  // same arrangement, in the find bar's own listener).
+  window.addEventListener(
+    'keydown',
+    (event) => {
+      if (event.isComposing) return;
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || !event.shiftKey) return;
+      if ((event.key || '').toLowerCase() !== 'c') return;
+      event.preventDefault();
+      event.stopPropagation();
+      requestStop();
+    },
+    true,
+  );
   attachBtn.addEventListener('click', () => {
     // One button, one dialog: the host routes the chosen file by extension — an image
     // becomes an attachment (`imagePicked`), anything else a reference (`mentionPicked`).
@@ -14512,6 +14642,27 @@ function relayout() {
   inputEl.addEventListener('focusout', onComposerFocusOut);
   composerEl.addEventListener('focusin', onComposerFocusIn);
   composerEl.addEventListener('focusout', onComposerFocusOut);
+  // A press or a key inside the document is the user acting here: a `focusout` that
+  // follows one may clear the intent, a bare one may not (`onComposerFocusOut`).
+  for (const gestureType of ['pointerdown', 'mousedown', 'keydown']) {
+    document.addEventListener(
+      gestureType,
+      () => {
+        composerGestureAt = perfNow();
+      },
+      true,
+    );
+  }
+  // Two more signals that the focus is back, independent of the host's `viewState`: the
+  // inner window's own `focus` (the platform focusing the webview frame on a window
+  // return, ~50 ms later — and the event the host message can lag behind or miss) and the
+  // page becoming visible again. Each restores only the intent that was kept.
+  window.addEventListener('focus', () => {
+    if (composerHadFocus) restoreComposerFocus('frame');
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && composerHadFocus) restoreComposerFocus('visible');
+  });
 
   // A press anywhere outside the dock while a restore is in flight is the user choosing a
   // new caret: the sequence ends at the press, not at a `focusin` a card head (which is not

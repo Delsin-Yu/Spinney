@@ -62,6 +62,8 @@ A node owns unfinished work while a background terminal or a sub-agent batch run
 
 Another branch or another session can run at the same time. It does not block this composer.
 
+After you send, the cursor goes back into the input box. The cursor also goes back when you return to the Spinney window.
+
 A sub-agent card has no composer. Its branch is read-only, and the banner says `Sub-agent branch (read-only) — driven by the main agent through spawn_agents / send_agent_message`.
 
 ### 3.2 The tree toolbar and the gestures
@@ -102,9 +104,9 @@ A thinking line holds the thinking of the model. The line starts with the tag `T
 
 A tool line holds one tool call: a verb, a label, and a time. A bold verb starts the line, for example `Read`, `Edited`, `Ran` or `Searched files`. The label is the short name that the agent gave to the step. When the agent gave no name, the label is the path, the command, the pattern or the session. The verb and the label use the dim text colour. The verb and the label are also italic. The label of a command or a pattern uses a monospace font and a smaller size. That label is not italic. The time is the duration of the call. It moves while the call runs, and it stops when the call ends. While the agent writes the call, the line shows the fixed label `Writing tool call...`. When the call starts, the verb, the label and the time replace that label. A line of a file tool also shows the lines that the call changed. The number of added lines is green, and it has a `+` before it. The number of removed lines is red, and it has a `-` before it. Spinney does not show a number that is zero. A call that changes no line shows neither number. Click the line to open the call. Spinney shows the call in the shape of its tool. A file shows with line numbers. A change shows as the red and the green lines of a diff. A command shows its output in a terminal shape. A directory shows its entries. An image shows as a picture, and a click opens the file in the editor. The path at the top of a file result opens that file. A long path gets shorter from its start, and the file name stays complete. The label of a file tool gets shorter the same way. Hover over a shortened path to show the whole path. In a directory listing, a click on a file opens that file. A folder entry has no click. A search shows each hit as its file, its line and the text, and a click opens that file at that line. A list of the session tree shows the number of nodes. A session call shows the session, the text that it sent, and the number of rounds that are left. The collapsed line also shows the rounds. A rename or a hand-off shows one sentence. A completion notice that starts a new round is one plain line, and the steps of that round follow it. A click on that line shows the summary of the batch. A completion notice in the middle of a round is a line like a tool line: its tag names the producer, and its output is one click away. The arguments of the call show as one line of words, never as JSON. The text uses a smaller, dimmer font. The error text follows when the call returned an error. The token line comes last. Click the line again to close it.
 
-The card does not grow with each step. It scrolls inside the work log. Drag the bottom-right corner of the card to make the work log taller.
+The card does not grow with each step. It scrolls inside the work log. While the turn runs, the card keeps a fixed height, so its buttons stay where they are. When the turn ends, the card shrinks to its content. Drag the bottom-right corner of the card to set a different size.
 
-A card can be up to 840 pixels high.
+While the turn runs, an open card is 840 pixels high by default. A dragged card can be up to 1200 pixels high.
 
 Only the last cards of the branch stay open. Spinney keeps the last six turns of the branch open. A turn above them is one line, and that line shows the start of the turn. Click the line to read the turn. The turn then opens, and it becomes the turn that you work on.
 
@@ -304,6 +306,8 @@ After the delete, the checkout moves to the parent of the branch. Deletion is pe
 | A queued completion notice | Writes the notice into the history of the node instead. The model sees it with your next prompt or with **▶ Continue**. |
 
 Stop touches one node. Other branches and other sessions keep running.
+
+Press `Ctrl+Shift+C` to stop the checked-out node from the keyboard. The shortcut stops the node also when the input box has text. **Steer** is not on the shortcut.
 
 ### 4.4 Steer
 

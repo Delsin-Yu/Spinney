@@ -224,8 +224,9 @@ went with it is deliberately **gone**, not disabled: `promoteAnswer` / `demoteAn
 `moveAnswerOut` went the same way with it: a text row is never inside a group, so the
 answer needs no move at all. History is why: the split had to be *measured* on every append
 (the answer's natural height is not something a stylesheet can read), and every measured
-pass was a chance to move a reader. One flow needs no measurement at all — the card's own
-cap (`--node-max-h`, 840 px) bounds the log, and a long turn scrolls in it.
+pass was a chance to move a reader. One flow needs no measurement at all — a **live** card's fixed height
+(`--node-expanded-h`, 840 px while the turn streams; `.node.expanded.live`) bounds the log,
+a finished card is content-sized under `--node-max-h`, and a long turn scrolls in either.
 
 **A cold card builds only what it shows, group by group.** A finished card with steps
 paints the flow, **each** group's header and the answer; every group's body is empty until
@@ -661,24 +662,38 @@ accumulated in `winBlurMs`), and coming back is the moment the diagnostic exists
   One line per return (59 of them in the measured 3 h 20 m), and a healthy one is still
   evidence: it says the surface agreed with its window at the moment the user came back.
 
-- `webview-composer-focus state=blur|restore|restored|skip|lost reason=… hasFocus=… active=…
-  relatedTarget=… msSinceBlur=… retries=…` — the **caret** half of the same return, and the
-  one place the platform's own focus is visible. A retained webview document keeps its DOM,
-  but `WebviewEditor.focus()` (which runs ~50 ms after the window comes back, throttled)
-  focuses the webview's **frame**, not the element inside it, so the composer's caret blinks
-  for a few milliseconds and is gone; VS Code closed "restore focus inside a retained
-  webview" as out of scope for extensions, so the webview re-asserts the caret itself
-  (`restoreComposerFocus` in `media/main.js`) and reports every sequence: `blur` is a caret
-  lost while the window was away (`hasFocus=false`, `relatedTarget` is where the focus went),
-  `restore` is a sequence starting (`reason=window|blur|mount|show`), `restored` / `lost` is
-  how it ended after `retries` re-asserts, and `skip` is the policy refusing — the dock hidden
-  or read-only, or a `focusout` that says the user clicked somewhere else in this document
-  (`reason=window/hidden`, `…/readonly`, `focus-elsewhere`, `pointer-elsewhere`). `active=` is
-  the element the document's focus was on (an id, or a tag plus two classes — never its text),
-  `msSinceBlur` is `-1` when the caret was never lost in this document, and `retries=0` next to
-  a `skip` is the proof that no focus call was even attempted. It is written per **sequence**,
-  not per tick: a healthy return with the caret in the dock writes two lines (`restore`,
-  `restored`), and one where the user had already clicked elsewhere writes none at all.
+- `webview-composer-focus state=blur|platform|restore|restored|skip|lost reason=… hasFocus=…
+  active=… relatedTarget=… msSinceBlur=… retries=…` — the **caret** half of the same return,
+  and the one place the platform's own focus is visible. A retained webview document keeps
+  its DOM, but `WebviewEditor.focus()` (which runs ~50 ms after the window comes back,
+  throttled) focuses the webview's **frame**, not the element inside it, so the composer's
+  caret blinks for a few milliseconds and is gone; VS Code closed "restore focus inside a
+  retained webview" as out of scope for extensions, so the webview re-asserts the caret
+  itself (`restoreComposerFocus` in `media/main.js`) and reports every sequence:
+  - `blur` is a caret lost while the window was away (`hasFocus=false`). The intent survives
+    and no ladder is armed — `focus()` does nothing while the document has no focus, and
+    the return paths restore the caret when it comes back;
+  - `platform` is a `focusout` with `hasFocus=true`, **no gesture** (no press or key in the
+    last 600 ms) and no `relatedTarget`: the platform re-taking the focus for the frame.
+    The intent survives and a ladder is armed. Reading this as a click was the Alt+Tab bug:
+    the blur cleared `composerHadFocus` and the window return that followed refused in
+    silence. A `focusout` that follows a gesture or names a `relatedTarget` is the user
+    moving the caret — the intent is over, no line is written (a dock a user clicks in and
+    out of all day would be the noisiest thing in the log);
+  - `restore` is a sequence starting (`reason=window|blur|frame|visible|mount|show`), and its
+    **first attempt calls `focus()` even when `activeElement` is still `#input`**
+    (`retries=0` next to a successful-looking sequence used to mean no focus call happened
+    at all); the `window` return (`viewState`), the inner window's own `focus`
+    (`reason=frame`) and a `visibilitychange` to `visible` are the three return signals;
+  - `restored` / `lost` is how it ended after `retries` re-asserts, and `skip` is the policy
+    refusing — the dock hidden or read-only, or a `focusout` that says the user moved the
+    caret elsewhere in this document (`reason=window/hidden`, `…/readonly`,
+    `focus-elsewhere`, `pointer-elsewhere`).
+  `active=` is the element the document's focus was on (an id, or a tag plus two classes —
+  never its text), `msSinceBlur` is `-1` when the caret was never lost in this document. It
+  is written per **sequence**, not per tick: a healthy return with the caret in the dock
+  writes two lines (`restore`, `restored`), and one where the user had already clicked
+  elsewhere writes none at all.
 
 - `webview-stall state=stale ms=… frames=… hiddenMs=… tab=… tabHiddenMs=… canvas=… dom=…
   doc=… zoom=…` — the renderer stopped producing frames for at least 3 s **in a tab that is

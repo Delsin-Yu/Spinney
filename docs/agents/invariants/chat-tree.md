@@ -149,6 +149,19 @@
   deletable while its sibling runs (`branchDeletionBlocked`). `session.updatedAt`
   is bumped, so the sidebar reorders — a deletion is a content change, unlike a
   rename.
+- **A live card's height is fixed at `--node-expanded-h` (`var(--node-max-h)`, 840 px)
+  while its turn streams** (`.node.expanded.live`; the `.live` class is synced from
+  `runningNodes` by `syncLiveCards`), and the content scrolls inside `.node-work`. It never
+  resizes with what streams into it: before this, the thinking row opening (up to 240 px)
+  grew the card, its fold at the answer shrank it again, and the answer grew it once more —
+  each change carried the composer at the card's bottom (so the Stop button moved under the
+  pointer). When the turn ends — done, stopped, an error — the class goes and the card
+  **shrinks back to its content**, under the same `--node-max-h` cap every card had; a
+  collapsed card is always content-sized. The drag-resize sets the card's
+  `--node-expanded-h` inline (with the width and `maxHeight`, all three persisted as
+  `customSize`), so a dragged card's live height is the dragged one and its finished cap is
+  still the dragged `maxHeight`; the composer-only "new session" card is exempt
+  (`height: auto`), and the sidecar monitors keep their own 200 px cell.
 - `node.customSize` (optional `{w,h}`) persists a user-resized card; it survives
   migration via `normalizeTreeSession` and is sent in the `tree` message as `size`.
 - `node.contextBaseId` (optional) is the other persisted per-node field: a **window-starting**

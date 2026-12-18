@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A live node card is fixed at a height while its turn streams, and shrinks back when the
+  turn ends.** The expanded card used to be content-sized: the thinking row grew it (up to
+  240 px of reasoning), the row folded back to one line when the answer began, the answer
+  grew it again — and the composer at the card's bottom, with the Stop button, travelled
+  with every change. A card whose turn is streaming now wears `.live` and is fixed at
+  `--node-expanded-h` (the card's own 840 px cap), with the log scrolling inside it; when
+  the turn ends (done, stopped, an error) the fixed height goes and the card shrinks to its
+  content under `--node-max-h`. The drag-resize still sets the card's own size
+  (`customSize`, up to 1200 px), and a collapsed card stays content-sized.
+- **`Ctrl+Shift+C` stops the checked-out node**, whatever the input box holds — with text in
+  the box the button is Steer and Enter steers, so the hotkey is the one Stop that needs
+  neither an empty box nor a click on a button. The webview handles it in capture phase
+  (a key pressed in a webview never reaches the workbench). After a send (or a steer) the
+  caret goes back into the input box even when the mouse pressed the button, so the new
+  node's composer is ready for the next keystroke.
 - **Steering messages: a message into work that is still going on.** While the checked-out
   node runs or owns unfinished work and the input box has text or an image, the composer's
   bottom-right button becomes **Steer** (`Enter` follows it); the same button with an empty
@@ -43,6 +58,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The composer keeps its caret across an Alt+Tab.** Two defects: on the way back the
+  platform re-takes the focus for the webview frame and the input's `focusout` arrives with
+  `document.hasFocus() === true` and no `relatedTarget`, which the webview read as "the user
+  clicked elsewhere in this document" and cleared the composer intent — the window-return
+  restore then refused in silence; and the restore ladder only called `focus()` when the DOM
+  no longer named `#input`, so a sequence that looked successful (`retries=0`) never
+  re-asserted anything. A `focusout` now clears the intent only when a press or key inside
+  the document caused it, or when it names a `relatedTarget`; a bare one is logged as
+  `platform` and keeps the intent. The first attempt of every restore calls `focus()` even
+  when `activeElement` is still `#input`, the inner window's own `focus` event and a
+  `visibilitychange` to visible are two more return signals beside the host's `viewState`,
+  and a window that goes away no longer arms a ladder that can only tick at nothing.
 - **A parallel sub-agent spawn no longer freezes the window.** The sub-agent event path was
   the one streaming path that posted a message per provider delta; a main turn's stream has
   always been coalesced into one message per 50 ms (`flushStreamDeltas`). Three parallel

@@ -8,6 +8,14 @@
      a card, so this (or the size the user dragged) is the only limit: a long turn
      scrolls inside `.node-work` instead of growing the card. */
   --node-max-h:   840px;
+  /* A **live** expanded card's height while its turn streams (`.node.expanded.live`:
+     content scrolls inside `.node-work` and the composer at the card's bottom stays put).
+     Before this, the height followed the content — a thinking row opened (up to 240 px),
+     folded back to one line when the answer began, then the answer grew the card — and
+     the Stop button travelled with it on every change. The card gives this height back
+     when the turn ends, shrinking to its content. The default is the card's own cap
+     (`--node-max-h`), and the drag-resize overrides it per card (inline, on the card). */
+  --node-expanded-h: var(--node-max-h);
   --bg:           var(--vscode-sideBar-background, #1e1e1e);
   --bg2:          var(--vscode-sideBarSectionHeader-background, #252526);
   --bg3:          var(--vscode-input-background, #2d2d30);
@@ -2843,8 +2851,10 @@ body.panning #tree-canvas {
   width: 320px;
   /* A long turn never grows the card: the whole essay scrolls inside `.node-work`
      (the card's one scroller) and the head, the pinned ask and the composer stay put.
-     840px is a reading height, and the drag-resize can raise it — never a second
-     opinion about it (the layout writes no inline size at all). */
+     This cap bounds a collapsed card and a finished expanded one; a **live** expanded
+     card is fixed at `--node-expanded-h` (`.node.expanded.live`), and the drag-resize
+     overrides either per card — never a second opinion about it (the layout writes no
+     inline size). */
   max-height: var(--node-max-h);
   background: var(--assistant-bg);
   border: 1px solid var(--border);
@@ -2871,6 +2881,18 @@ body.panning #tree-canvas {
   max-height: var(--node-max-h);
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
   z-index: 2;
+}
+
+/* A **live** card (a turn is streaming into it: `runningNodes`, synced as the `.live`
+   class by `syncLiveCards` in media/main.js) is fixed at `--node-expanded-h` instead of
+   being content-sized: the thinking row opens (up to 240 px), folds back to one line when
+   the answer starts and the answer grows the card — each of those used to resize the card
+   and carry the composer at its bottom (the Stop button) with it. When the turn ends —
+   done, stopped or an error — the class goes and the card shrinks back to its content
+   (capped at `--node-max-h`), one change at the end instead of many during it. */
+.node.expanded.live {
+  height: var(--node-expanded-h);
+  max-height: var(--node-expanded-h);
 }
 
 .node.active {
@@ -2903,6 +2925,9 @@ body.panning #tree-canvas {
    It lives in the tree canvas, so it pans/zooms with the view like any node; no
    height cap, so the pane can never clip its own Send button. */
 .node.composer-node {
+  /* The bare "New session" card hosts the whole input: it hugs its content, so the fixed
+     expanded height does not apply to it. */
+  height: auto;
   max-height: none;
 }
 

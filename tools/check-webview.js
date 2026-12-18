@@ -1563,6 +1563,56 @@ if (contextLabel !== 'ctx 50%') {
       problems.push(`openImage carried ${JSON.stringify(openPost)} (expected coordinates only)`);
     }
   }
+  // 7. A press on Send that lands on the button still hands the caret back to the input:
+  //    the send keeps the user in the composer, so the new node's dock is ready for the
+  //    next keystroke (or a steer).
+  input.value = 'after the click';
+  state([], []);
+  const sendBtnEl = elementById('send-btn');
+  if (typeof sendBtnEl.focus === 'function') sendBtnEl.focus();
+  if (document.activeElement !== sendBtnEl) {
+    problems.push('the Send-button fixture could not move the caret onto the button');
+  }
+  click(sendBtnEl);
+  if (document.activeElement !== input) {
+    problems.push('a click on Send left the caret on the button — the send must keep the user in the composer');
+  }
+  // 8. Ctrl+Shift+C stops the checked-out node whatever the box holds: with text in the
+  //    box the button is Steer and Enter steers, so the hotkey is the one Stop that needs
+  //    neither an empty box nor a click on a button a laying-out card may be moving.
+  typeInto('a steer in waiting');
+  const stopMark = posted.length;
+  for (const handler of listeners.keydown || []) {
+    handler({
+      key: 'c',
+      ctrlKey: true,
+      shiftKey: true,
+      altKey: false,
+      isComposing: false,
+      preventDefault() {},
+      stopPropagation() {},
+    });
+  }
+  const hotkeyStop = posted.slice(stopMark).find((m) => m.type === 'stop');
+  if (!hotkeyStop) {
+    problems.push('Ctrl+Shift+C posted no stop while the box held text');
+  } else if (hotkeyStop.nodeId !== NODE_ID) {
+    problems.push(`Ctrl+Shift+C stopped ${JSON.stringify(hotkeyStop.nodeId)}, expected ${NODE_ID}`);
+  }
+  // 9. A live card wears `.live` (the fixed-height slot, `.node.expanded.live`) while its
+  //    turn streams, and gives it back when the turn ends so a finished card shrinks to
+  //    its content again.
+  state([NODE_ID], []);
+  const liveCard = elementById('tree-canvas').children.find((child) => child.dataset && child.dataset.id === NODE_ID);
+  if (!liveCard) {
+    problems.push('the live-height fixture found no card for the focus node');
+  } else if (!liveCard.classList.contains('live')) {
+    problems.push('a streaming node card wears no `.live` class (its height is not pinned while the turn streams)');
+  }
+  state([], []);
+  if (liveCard && liveCard.classList.contains('live')) {
+    problems.push('a finished node card keeps `.live` (it would never shrink back to its content)');
+  }
   input.value = '';
 }
 
@@ -10593,6 +10643,69 @@ setTimeout(async () => {
         problems.push(
           'the window return after the user moved the caret elsewhere still started a `composer-focus` sequence — ' +
             'that `focusout` (with `document.hasFocus()` true) should have cleared the intent',
+        );
+      }
+
+      // The platform re-taking the focus on a window return: a `focusout` with
+      // `document.hasFocus()` TRUE, no `relatedTarget` and no press or key behind it. That
+      // is not the user moving the caret — reading it as one cleared the intent, and the
+      // window return that followed refused in silence (the caret lost for good). The
+      // intent must survive it, and the trace must name it `platform`.
+      // Wait out the gesture window first: an earlier press in this replay must not make
+      // this `focusout` look like a user action.
+      await sleep(650);
+      input.focus();
+      documentFocused = true;
+      const platformMark = diagnostics.length;
+      dispatchFocusEvent(input, 'focusout', null);
+      await sleep(150);
+      if (document.activeElement !== input) {
+        problems.push(
+          'a platform focusout (hasFocus true, no gesture, no relatedTarget) lost the composer caret — the intent ' +
+            'was cleared as if the user had clicked elsewhere, so the window return that follows cannot restore it',
+        );
+      }
+      if (!focusReport('platform', undefined, platformMark)) {
+        problems.push(
+          'the platform focusout left no `state: "platform"` composer-focus trace — a blur that is not the user must ' +
+            'be tellable from one that is in the log',
+        );
+      }
+
+      // The inner window's own `focus` (the platform focusing the webview frame) restores
+      // the caret too: the host's `viewState` may lag behind it or be missed.
+      input.focus();
+      documentFocused = true;
+      document.activeElement = null;   // the platform stomped the inner focus
+      const frameMark = diagnostics.length;
+      for (const handler of listeners.focus || []) {
+        handler({});
+      }
+      await sleep(150);
+      if (document.activeElement !== input) {
+        problems.push(
+          "the inner window's `focus` event did not restore the composer caret (reason `frame`) — the platform's " +
+            'frame focus is the moment the caret is actually lost, and the host message is not the only signal',
+        );
+      }
+      if (!focusReport('restore', 'frame', frameMark)) {
+        problems.push('the inner window `focus` restored nothing and left no `reason: "frame"` composer-focus trace');
+      }
+
+      // A press outside the composer is the user leaving: the `focusout` that follows it
+      // clears the intent, and a window return after it must not drag the caret back.
+      input.focus();
+      for (const handler of listeners.mousedown || []) {
+        handler({ target: document.getElementById('tree-canvas'), preventDefault() {}, stopPropagation() {} });
+      }
+      document.activeElement = document.body;
+      dispatchFocusEvent(input, 'focusout', null);
+      windowAwayAndBack();
+      await sleep(150);
+      if (document.activeElement === input) {
+        problems.push(
+          'a window return after a press outside the composer focused `#input` — a focusout that follows a press ' +
+            'is the user leaving, and the restore must never steal the caret back',
         );
       }
 
