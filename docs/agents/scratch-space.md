@@ -23,6 +23,14 @@ above, created on demand). The same rule applies — this location replaces the
 `.spinney/` that a folder would provide, and scratch files still never go to
 `C:\Temp` or the system temp dir. See `docs/agents/no-repo-mode.md`.
 
+**One deliberate exception to "never the system temp dir".** A click on a sent image
+(`openImage`, `docs/agents/invariants/steering.md`) opens a **copy** of those bytes in a
+VS Code tab, and the copy goes to the system temp dir:
+`os.tmpdir()/spinney-images/<name>-<sha1 first 8>.<ext>`. It is a deliverable for an
+editor tab rather than agent scratch, the name is content-addressed so a second click is
+the same file (and the same tab), and the OS may clear it — a click writes it again.
+Nothing else may write there; everything above still belongs in `.spinney/`.
+
 **`artifacts/` is the second gitignored directory, and it is not scratch.** It holds
 the **deliverables** of a build — `spinney-<version>.vsix` — laid out by
 `tools/collect-artifacts.mjs`, which replaces the previous file of a kind instead of

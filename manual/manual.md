@@ -48,14 +48,15 @@ The tree holds one card per turn. A new turn goes below the turn it answers. The
 | **Send** | Sends the message and starts a turn. The button is disabled in four cases: the input box is empty, the context window is full (section 10.3), this window is read-only, or the checked-out node is a sub-agent branch. `Enter` sends only through this button, so it does nothing while the button is disabled. |
 | **Compress** | Moves the conversation into a new context window at any fill level (section 10.4). The label is `Compress and send` when the input box has text or an attachment. It does not show on the first card of a tree, because there is nothing above it to hand over. It does not show on a compression card either. A click asks one question: **Simple** (a pointer handoff, no extra request) or **Agentic** (a compression turn). Spinney then puts a **compression card** below your window. A click does not open a new window: you continue in that card (section 10.4). The button is disabled in a read-only window and on a sub-agent branch, and it hides while **Stop** shows. The tooltip is `Compress this conversation and send this message into the new context window (the harness asks first)` when the box has content, and `Move this conversation into a new context window: a pointer (Simple) or a compression turn (Agentic). The harness asks which, and which setup the new window uses.` when the box is empty. |
 | **Continue with new context** | Shown only when the setup the composer shows differs from the frozen one (section 3.4). A click continues this conversation under the live setup and forks the tree, so the old tree keeps its own bytes. The tooltip is `Continue this conversation under the setup the composer shows now. The tree forks, so the old one keeps its own bytes.` |
-| **Stop** | Ends the turn at the checked-out node. It kills the background terminals and the sub-agents of that node too. Nothing continues. The tooltip is `Stop this turn` or `Stop this node: kill its background tasks and sub-agents (nothing is sent to the model)`. |
+| **Stop** | Ends the turn at the checked-out node. It kills the background terminals and the sub-agents of that node too. Nothing continues. It shows while the input box is empty. The tooltip is `Stop this turn` or `Stop this node: kill its background tasks and sub-agents (nothing is sent to the model)`. |
+| **Steer** | Shows on the **Stop** button while the input box has text or an attachment (section 4.4). A click sends the message into the work of the checked-out node. The tooltip is `Steer the running turn with this message: running commands move to the background and the current step is interrupted`, or `Steer this node: wake it with this message; running commands move to the background`. |
 | Prompt snippets | Opens a menu of pre-written instructions. A click inserts the text into the input box. Nothing is sent. Spinney ships `Plan` and `Implement Parallel`. Add your own rows with `spinney.promptSections` (section 11). |
 | **Attach** | Opens one file dialog for any file. An image file becomes an attachment (section 9). Any other file goes into the input box as a path reference (section 3.6). The tooltip is `Attach or reference a file`. You can also paste an image into the input box. |
 | Model dropdown | Picks the model card for a new node. A send that continues this conversation keeps the frozen setup (section 3.4). The list groups the cards by provider. |
 | Gear button | Opens the model-cards page. The tooltip is `Manage model cards…`. |
 | Thinking-effort dropdown | Picks the thinking level. The list is the list of the active card. |
 
-**Send** and **Stop** are one button with two meanings. The button shows **Stop** while the checked-out node runs a turn, or while that node still owns unfinished work. **Stop** replaces every other button, so **Send**, **Compress** and **Continue with new context** go away while it shows.
+**Send** and **Stop** are one button with two meanings. The button shows **Stop** while the checked-out node runs a turn, or while that node still owns unfinished work, and the input box is empty. With text or an attachment in the box, the same button shows **Steer** (section 4.4). **Stop** and **Steer** replace every other button, so **Send**, **Compress** and **Continue with new context** go away while one of them shows. `Enter` goes through the same button, so it steers when the button shows **Steer**.
 
 A node owns unfinished work while a background terminal or a sub-agent batch runs, or while a completion notice waits for it. You cannot send into such a node. There is no queue. Press **Stop** first, or send from another node.
 
@@ -304,6 +305,24 @@ After the delete, the checkout moves to the parent of the branch. Deletion is pe
 
 Stop touches one node. Other branches and other sessions keep running.
 
+### 4.4 Steer
+
+**Steer** is the **Stop** button while the input box has text or an attachment. A steering message goes into the work that is in progress. It does not open a new card.
+
+| What runs | What Steer does |
+|---|---|
+| A model request | Stops the request. The text that already arrived stays in the card. |
+| A tool call | Stops that call. The other calls of the same step do not start. The model sees a result for each call. |
+| A foreground command | Moves the command to the background of the node. The command keeps running, and its completion notice comes as usual. |
+| A background terminal, or a sub-agent | Nothing. It keeps running. |
+| A synced sub-agent batch | Moves the batch to the background. The batch reports as a notice when it ends. |
+
+The message shows as a blue bubble in the middle of the card, between the steps. It is never in a folded step group. The turn continues after it.
+
+If the turn ends before the message reaches the model, the text goes back into the input box. It comes before the text that you typed in the meantime. Images go back to the attachments.
+
+A node with no running turn starts a new round on the same card with the message. This node can be one that owns unfinished work.
+
 ## 5. Sessions and tabs
 
 The **Sessions** view lists every session, newest change first. Each row shows the title, a state icon, and a line `{0} node(s) · <time>`. A session that runs a turn or a background job shows a spinner.
@@ -529,6 +548,8 @@ You cannot remove a running job from the dock. Terminate it first, and then remo
 
 Attach an image with the **Attach** button, or paste one into the input box. Pending attachments show as small pictures with an **×** button.
 
+Click an image in one of your messages to open it. Spinney opens a copy of the image in an editor tab. This works on the first message of a card and on a steering message (section 4.4).
+
 Only a card with `vision.enabled` accepts an image. Spinney ships `deepseek-flash` with image support on.
 
 | Situation | What happens |
@@ -748,7 +769,7 @@ The conversations stay on disk after an uninstall. They are in the data folder o
 
 The control plane is off by default. It listens on `127.0.0.1` and it needs a bearer token.
 
-It exists for an external controller. `POST /continue` makes the agent run an instruction that comes from the caller. Treat the port as a trust boundary of your machine. Turn it on only if you need it.
+It exists for an external controller. `POST /continue` makes the agent run an instruction that comes from the caller. `POST /steer { nodeId, message }` sends a steering message into one node (section 4.4). Treat the port as a trust boundary of your machine. Turn it on only if you need it.
 
 With the plane on, Spinney writes the port and the token to `<extension storage>/http/<instanceId>.json`.
 

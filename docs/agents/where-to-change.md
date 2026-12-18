@@ -96,6 +96,16 @@
   `media/main.js` with `.node-rollover` / `.edge-context` / `.node-ctx-badge` in
   `media/style.css`, the seven strings in `l10n/bundle.l10n.*.json`, and the guard
   `tools/check-context-rollover.js` (`npm run check:rollover`).
+- **Steering messages** → `docs/agents/invariants/steering.md`: the primitive file
+  `src/agent/steer.ts`, the step signals and `drainSteer` in `src/agent/agent.ts`,
+  `SessionRuntime.steerNode` / `buildSteerContent` / `recordSteerSources` /
+  `restoreComposer` in `src/chat/runtime.ts`, the `steer` / `composerRestore` /
+  `openImage` message cases and `steerIn` / `openUserImage` in
+  `src/chat/ChatViewProvider.ts`, `POST /steer` in `src/http/controlServer.ts`, the
+  Steer button and `addSteerBubble` in `media/main.js` with `.msg.user.steer` /
+  `#stop-btn.steer` / `.msg-img` in `media/style.css`, the `steer` item kind in
+  `src/chat/tree.ts`, and the guards `tools/steer-acceptance.js` (`check:steer`) +
+  `tools/check-webview.js`.
 - **Background terminals** → `src/chat/backgroundHub.ts` (the `(session, node)`
   registries + session-local ids + the `onRegistered` hook), the
   `// ---- Background terminals ----` / `// ---- Completion signals ----` sections of

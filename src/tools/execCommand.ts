@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as vscode from 'vscode';
+import { isSteerAbort } from '../agent/steer';
 import { AgentTool, TOOL_TITLE_DESCRIPTION } from '../agent/types';
 import type { BackgroundAccess } from '../chat/backgroundHub';
 import { formatDuration } from '../duration';
@@ -151,6 +152,35 @@ function promotionMessage(
     `The command was still running after ${foregroundMs} ms (${dur}) in ${cwd}, so it was moved to the ` +
     `background when the ${sliceSec} s foreground slice (spinney.execForegroundSeconds) ran out. ` +
     `Nothing was killed by the move and it keeps running.\n` +
+    `Command: ${command}\n` +
+    `Working directory: ${cwd}\n` +
+    nodeJobGuidance(id) +
+    (soFar ? `\nOutput so far:\n${soFar}` : '')
+  );
+}
+
+/**
+ * The result of a promotion a **steering message** caused: the user interjected while
+ * the command was holding the turn, so the turn goes on and the command was moved to
+ * the background instead of being killed.
+ *
+ * The first line is the same frozen `[command moved to background: id N]` the slice
+ * promotion carries (the guard and the docs quote it byte for byte): what the model
+ * needs first is where the command went. The second line says why this time it was
+ * the user and not the foreground slice.
+ */
+function steerPromotionMessage(
+  id: number,
+  dur: string,
+  command: string,
+  cwd: string,
+  output: string,
+): string {
+  const soFar = output.trim();
+  return (
+    `[command moved to background: id ${id}]\n` +
+    `The user sent a steering message while the command was still running after ${dur} in ${cwd}, ` +
+    `so it was moved to the background to let the turn continue. Nothing was killed by the move and it keeps running.\n` +
     `Command: ${command}\n` +
     `Working directory: ${cwd}\n` +
     nodeJobGuidance(id) +
@@ -334,6 +364,22 @@ function runForeground(run: ForegroundRun): Promise<string> {
 
     if (signal) {
       abortHandler = () => {
+        // A steering message is not a Stop: the command must not die with the step it
+        // was holding. With a hub to hand it to it becomes a node background job — the
+        // very move the foreground slice makes — and the result says where it went.
+        // With no hub there is nowhere to hand it, so it is killed as before.
+        if (isSteerAbort(signal) && promote && !settled) {
+          settled = true;
+          cleanup();
+          const id = promote();
+          perf(
+            `exec end ${pidField(handle)} run_type=foreground outcome=promoted code=none ` +
+              `ms=${Date.now() - startedAt}`,
+          );
+          const dur = formatDuration(Date.now() - startedAt);
+          resolve(steerPromotionMessage(id, dur, command, cwd, handle.getOutput()));
+          return;
+        }
         killAndLog();
         finish('aborted');
       };

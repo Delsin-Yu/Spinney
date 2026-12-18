@@ -3598,11 +3598,14 @@
     if (attachments && attachments.length) {
       const imgWrap = document.createElement('div');
       imgWrap.className = 'msg-imgs';
-      for (const att of attachments) {
+      for (let i = 0; i < attachments.length; i++) {
+        const att = attachments[i];
         const img = document.createElement('img');
         img.className = 'msg-img';
         img.src = att.dataUrl;
         img.title = att.name || tr('image');
+        img.dataset.attIndex = String(i);
+        wireSentImage(img, 'ask', card);
         imgWrap.appendChild(img);
       }
       node.appendChild(imgWrap);
@@ -3619,6 +3622,82 @@
     // The pencil lives in the bubble just built, so it is put back here — a render that
     // wiped the ask's children took the chip with them.
     syncAskEdit(card);
+    return node;
+  }
+
+  /**
+   * One clickable thumbnail of a **sent** image (the opening ask's or a steering
+   * bubble's). A click names the image by coordinates — the node, which bubble
+   * (`scope`, with the steering bubble's `steerIndex`) and the attachment index — and
+   * the host opens its own copy of the bytes in a VS Code tab (`openImage`). Nothing
+   * about the image data travels back from here.
+   */
+  function wireSentImage(img, scope, card) {
+    img.addEventListener('click', () => {
+      const nodeId = card && card._nodeId;
+      if (!nodeId) return;
+      const msg = { type: 'openImage', nodeId, scope, attIndex: Number(img.dataset.attIndex) };
+      if (scope === 'steer') {
+        msg.steerIndex = Number(img.dataset.steerIndex);
+      }
+      vscode.postMessage(msg);
+    });
+  }
+
+  /**
+   * The ordinal of a steering bubble inside its card — the index the host resolves with
+   * `displayItems.filter(kind === 'steer')[steerIndex]`. The card keeps the count of the
+   * steering bubbles it has painted: a full render resets it (`renderNodeItems`) and
+   * every bubble advances it, so the live path and a repaint agree on the number.
+   */
+  function steerOrdinal(card, advance) {
+    if (!card) return 0;
+    const at = card._steerCount || 0;
+    if (advance) card._steerCount = at + 1;
+    return at;
+  }
+
+  /**
+   * One steering message inside a node's flow: the same blue rounded bubble the pinned
+   * ask wears (`.msg.user`, Markdown body, image thumbnails), but in `.node-work` —
+   * where the message entered the history, between the steps it interrupted and the
+   * next ones. It is **never** folded into a step group: the caller closes the group it
+   * interrupted, and this bubble is the boundary between the two runs. It also carries
+   * the steering ordinal, which is how an image click addresses the right display item
+   * (`openImage` with `scope: 'steer'`).
+   */
+  function addSteerBubble(item) {
+    if (!messagesEl) return null;
+    const card = cardOfLog(messagesEl);
+    const node = el('div', 'msg user steer');
+    node.dataset.kind = 'steer';
+    const steerIndex = steerOrdinal(card, true);
+    node.dataset.steerIndex = String(steerIndex);
+    const attachments = Array.isArray(item && item.attachments) ? item.attachments : [];
+    if (attachments.length) {
+      const imgWrap = document.createElement('div');
+      imgWrap.className = 'msg-imgs';
+      for (let i = 0; i < attachments.length; i++) {
+        const att = attachments[i];
+        const img = document.createElement('img');
+        img.className = 'msg-img';
+        img.src = att.dataUrl;
+        img.title = att.name || tr('image');
+        img.dataset.attIndex = String(i);
+        img.dataset.steerIndex = String(steerIndex);
+        wireSentImage(img, 'steer', card);
+        imgWrap.appendChild(img);
+      }
+      node.appendChild(imgWrap);
+    }
+    const text = item && typeof item.text === 'string' ? item.text : '';
+    if (text) {
+      const body = el('div', 'answer');
+      body.innerHTML = renderMarkdown(text);
+      node.appendChild(body);
+    }
+    messagesEl.appendChild(node);
+    followActive();
     return node;
   }
 
@@ -6777,6 +6856,14 @@ function addBackgroundNotice(item) {
       renderItemInto(item);
       return;
     }
+    if (item.kind === 'steer') {
+      // A steering bubble is a boundary of its own (never folded into a step group): it
+      // ends the run above it and an ordinary group opens after it again. The live path
+      // draws it the same way (`case 'steer'`).
+      closeStepsGroup();
+      renderItemInto(item);
+      return;
+    }
     if (item.kind === 'tool') {
       const group = ensureStepsGroup();
       if (group) {
@@ -6849,6 +6936,9 @@ function addBackgroundNotice(item) {
     // at elements the wipe above detached.
     card._openGroup = null;
     card._groups = [];
+    // The steering ordinals of this render (`addSteerBubble` counts up from here), so a
+    // repainted card addresses its steering bubbles exactly like the live one did.
+    card._steerCount = 0;
     openSteps = null;
     const prevMsg = messagesEl;
     const prevPrompt = promptEl;
@@ -6885,6 +6975,13 @@ function addBackgroundNotice(item) {
     // collector (`stripStepsBody`).
     const lazyGroups = hasSteps && !!virtual && !runningNodes.has(card.dataset ? card.dataset.id : '');
     for (const item of work) {
+      if (item.kind === 'steer') {
+        // A steering bubble closes the run of steps it interrupted and stays in the flow
+        // — never inside a group, in a finished card and a streaming one alike.
+        closeStepsGroup();
+        renderItemInto(item);
+        continue;
+      }
       if (lazyGroups) paintFinishedItem(item);
       else renderItemInto(item);
     }
@@ -6954,6 +7051,8 @@ function addBackgroundNotice(item) {
   function renderItemInto(item) {
     if (item.kind === 'user') {
       addUserPrompt(item.text, item.attachments);
+    } else if (item.kind === 'steer') {
+      addSteerBubble(item);
     } else if (item.kind === 'harness') {
       addHarnessNote(item.text);
     } else if (item.kind === 'assistant') {
@@ -11529,6 +11628,17 @@ function relayout() {
     return !!String(inputEl.value || '').trim() || pendingAttachments.length > 0;
   }
 
+  /**
+   * Whether the composer's bottom-right button is **Steer** right now: the view focus
+   * node is doing something (streaming or locked) AND the box holds something to send.
+   * One button, two labels: an empty box stops, a box with text or images steers — a
+   * steering message is an interjection into the work that is going on, so it only
+   * exists where there is work to interject into.
+   */
+  function focusCanSteer() {
+    return (focusIsRunning() || focusIsLocked()) && hasComposerContent();
+  }
+
   /** Whether the *view focus* node is a sidecar card (a sub-agent window / job card). */
   function focusIsAgent() {
     const node = treeNodes[treeActiveId];
@@ -11646,12 +11756,22 @@ function relayout() {
     } else if (focusIsRunning() || focusIsLocked()) {
       stopBtn.classList.remove('hidden');
       sendBtn.classList.add('hidden');
-      // The same button has two scopes, so say which one applies: a node that owns
-      // background work is union-killed (and the model is told nothing), a plain
-      // streaming node only has its turn cancelled.
-      stopBtn.title = focusIsLocked()
-        ? tr('Stop this node: kill its background tasks and sub-agents (nothing is sent to the model)')
-        : tr('Stop this turn');
+      // The same button has two meanings: with an **empty** box it stops (a node that
+      // owns background work is union-killed, a plain streaming node only has its turn
+      // cancelled), and with content in the box it becomes **Steer** — the message goes
+      // into the work that is going on, not into a new turn.
+      const steering = focusCanSteer();
+      stopBtn.classList.toggle('steer', steering);
+      stopBtn.textContent = steering ? tr('Steer') : tr('Stop');
+      stopBtn.title = steering
+        ? focusIsLocked()
+          ? tr('Steer this node: wake it with this message; running commands move to the background')
+          : tr(
+              'Steer the running turn with this message: running commands move to the background and the current step is interrupted',
+            )
+        : focusIsLocked()
+          ? tr('Stop this node: kill its background tasks and sub-agents (nothing is sent to the model)')
+          : tr('Stop this turn');
     } else {
       stopBtn.classList.add('hidden');
       sendBtn.classList.remove('hidden');
@@ -12169,6 +12289,41 @@ function relayout() {
     // The composer is *not* cleared here (§4.4): a send that the host refuses must not
     // have eaten the user's text. The host clears the box — attachments and all — with
     // `composerClear` once it really took the message.
+  }
+
+  /**
+   * The composer's **Steer** action (the same button that shows Stop while the box is
+   * empty): the message goes into the work the view focus node is doing — the live
+   * run's next boundary, or a wake of the node when it has no live run. Like `send()`
+   * the box is untouched here: the host clears it with `composerClear` when the runtime
+   * really took the message, and a steer the turn ends before delivering comes back to
+   * the box through `composerRestore`.
+   */
+  function steer() {
+    const text = inputEl.value.trim();
+    if (readOnly || !focusCanSteer()) return;
+    if (!text && pendingAttachments.length === 0) return;
+    setFollow(true);
+    vscode.postMessage({ type: 'steer', text, attachments: pendingAttachments });
+  }
+
+  /**
+   * Put an undelivered steering message back into the composer, **in front of** what is
+   * already there: the user may have typed more after pressing Steer. The text takes a
+   * newline before the current value, the images go back to the front of the pending
+   * list, and the composer re-reads its state (an emptied box must not stay disabled).
+   */
+  function restoreComposer(text, attachments) {
+    const back = typeof text === 'string' ? text : '';
+    if (back) {
+      const current = inputEl.value || '';
+      inputEl.value = current ? `${back}\n${current}` : back;
+    }
+    if (Array.isArray(attachments) && attachments.length > 0) {
+      pendingAttachments = [...attachments, ...pendingAttachments];
+      renderPendingAttachments();
+    }
+    afterComposerWrite();
   }
 
   // The input never scales with anything, so its height cap is a constant.
@@ -13722,6 +13877,24 @@ function relayout() {
           addBackgroundNotice(msg.item);
         });
         break;
+      case 'steer':
+        // A steering message the host really pushed into the node's history: the bubble
+        // lands in the middle of the flow, after the answer or the tool batch it cut
+        // short. Finalize the streaming answer first (its markdown is what the partial
+        // text becomes) and close the open step group: a steering bubble is a boundary
+        // of its own and is never folded into a group.
+        routeTo(msg.nodeId, () => {
+          finalizeStreamingAnswer();
+          closeStepsGroup();
+          addSteerBubble(msg.item);
+        });
+        break;
+      case 'composerRestore':
+        // A steering message the turn ended before delivering comes back to the box: the
+        // text in front of whatever the user has typed since, the images in front of the
+        // pending attachments. Nothing was rendered for it, so nothing is removed.
+        restoreComposer(msg.text, msg.attachments);
+        break;
       case 'imagePicked':
         addPendingAttachment(msg.dataUrl, msg.name);
         break;
@@ -14230,6 +14403,12 @@ function relayout() {
   newContextBtn.addEventListener('click', () => newContextTurn('fork'));
   compressBtn.addEventListener('click', () => newContextTurn('compression'));
   stopBtn.addEventListener('click', () => {
+    // One button, two meanings (`focusCanSteer`): with content in the box it is Steer —
+    // the message goes into the work that is going on — and with an empty box it is Stop.
+    if (focusCanSteer()) {
+      steer();
+      return;
+    }
     setStatus(tr('Stopping…'));
     // Stop only the view focus node's run (spec §3.2): other nodes stay running.
     // A null focus (no node) means "stop everything in this session".
@@ -14276,9 +14455,15 @@ function relayout() {
     if (mentionHandleKey(event)) return;
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
-      // Enter is the Send button's other face: a disabled Send means Enter does
-      // nothing too, instead of sending something the button refuses to.
-      if (!sendBtn.disabled) send();
+      // Enter is the composer's visible button's other face: Send when Send shows (a
+      // disabled Send means Enter does nothing too), and **Steer** while the Stop
+      // button has turned into it. An empty box beside a running node keeps answering
+      // Stop's button — Enter alone never stops anything.
+      if (!sendBtn.classList.contains('hidden')) {
+        if (!sendBtn.disabled) send();
+      } else if (focusCanSteer()) {
+        steer();
+      }
     }
     // A caret move fires no `input`: the token under the caret after the key's own
     // default action may be another one, or none at all.

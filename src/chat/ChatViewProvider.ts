@@ -1,8 +1,10 @@
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { Agent } from '../agent/agent';
+import { isSteerAbort } from '../agent/steer';
 import { replyLanguageName, replyLanguageTag } from '../agent/languages';
 import { ClientRegistry } from '../agent/clients';
 import { ChatMessage, ThinkingEffort } from '../agent/types';
@@ -5060,6 +5062,34 @@ export class ChatViewProvider implements ControlHost, RuntimeHost {
   }
 
   /**
+   * Steer (`POST /steer`): one steering message into one node — the live run's next
+   * boundary, or a wake of that node when it has no live run (`steerNode`). Never a
+   * union kill: background jobs and sub-agents keep running, and the turn continues to
+   * its normal end. An unknown session or node is refused (409), and so is a message
+   * the runtime did not accept.
+   */
+  async controlSteer(opts: { sessionId?: string; nodeId?: string; message: string }): Promise<ControlResult> {
+    const message = String(opts.message ?? '').trim();
+    if (!message) {
+      return { ok: false, error: 'message is required' };
+    }
+    const session = opts.sessionId ? this.sessions.find((s) => s.id === opts.sessionId) : this.getActiveSession();
+    if (!session) {
+      return { ok: false, error: `no such session: ${opts.sessionId ?? '(active)'}` };
+    }
+    const rt = this.runtimeFor(session);
+    const nodeId = opts.nodeId ?? session.activeNodeId ?? session.rootIds[0];
+    if (!nodeId || !session.nodes[nodeId]) {
+      return { ok: false, error: `no such node: ${opts.nodeId ?? '(active)'}` };
+    }
+    const result = await rt.steerNode(nodeId, message, []);
+    if (!result.ok) {
+      return { ok: false, error: `steer refused: ${result.code ?? 'refused'}`, sessionId: session.id, nodeId };
+    }
+    return { ok: true, sessionId: session.id, nodeId, delivered: result.delivered };
+  }
+
+  /**
    * Create a fresh session (or jump to an existing one) and optionally send a
    * caller-supplied prompt as its first turn. With `sessionId` the target session
    * is resolved explicitly and refused only while the **target node** (the
@@ -5311,7 +5341,11 @@ export class ChatViewProvider implements ControlHost, RuntimeHost {
           : blocker.code === 'held'
             ? 'held for a window reload'
             : `unavailable (${blocker.code})`;
-    const stopped = signal.aborted ? ' (Stop: the wait ended early)' : '';
+    const stopped = isSteerAbort(signal)
+      ? ' (the user sent a steering message: the wait ended early)'
+      : signal.aborted
+        ? ' (Stop: the wait ended early)'
+        : '';
     return (
       `still busy after ${waited}${stopped}: node ${nodeId} is ${what}. ` +
       'Wait again, use interrupt_session (agent-started work only), or report back to your user.'
@@ -6013,6 +6047,138 @@ export class ChatViewProvider implements ControlHost, RuntimeHost {
   }
 
   /**
+   * The composer's Steer button's host half (`steer` from the webview): one steering
+   * message into the focus node. The composer is cleared only when the runtime really
+   * took it — the same rule a send follows — and a message the turn ends before
+   * delivering comes back to the composer through `composerRestore` (`SessionRuntime`).
+   */
+  private async steerIn(rt: SessionRuntime, text: string, attachments: unknown): Promise<void> {
+    if (this.isHeld()) {
+      rt.postNotice(
+        'warning',
+        vscode.l10n.t('An external controller is rebooting the window; please wait a moment.'),
+      );
+      return;
+    }
+    if (this.readOnly) {
+      rt.postNotice('warning', this.readOnlyNotice());
+      return;
+    }
+    const nodeId = rt.session.activeNodeId;
+    if (!nodeId) {
+      return;
+    }
+    const list = Array.isArray(attachments) ? (attachments as UserAttachment[]) : [];
+    const result = await rt.steerNode(nodeId, text, list);
+    if (result.ok) {
+      this.postTo(rt.sessionId, { type: 'composerClear' });
+    }
+  }
+
+  /**
+   * A click on an image inside a user bubble (`openImage` from the webview): the ask's
+   * or a steering message's, addressed by **coordinates** — the node, which bubble
+   * (`scope: 'ask'` is the node's first `user` item, `scope: 'steer'` the
+   * `steerIndex`-th `steer` item) and which attachment in it. The bytes never travel
+   * back from the webview: the host opens its own copy, written to a temp file named
+   * after the attachment and its content hash, so a second click lands on the same
+   * file and VS Code focuses its tab.
+   */
+  private async openUserImage(sessionId: string, message: any): Promise<void> {
+    const rt = this.runtimes.get(sessionId);
+    if (!rt) {
+      return;
+    }
+    const node = rt.session.nodes[String(message?.nodeId ?? '')];
+    if (!node) {
+      return;
+    }
+    const scope = message?.scope === 'steer' ? 'steer' : 'ask';
+    let item: DisplayItem | undefined;
+    if (scope === 'ask') {
+      item = node.displayItems.find((it) => it.kind === 'user');
+    } else {
+      const steers = node.displayItems.filter((it) => it.kind === 'steer');
+      const index = Number(message?.steerIndex);
+      item = Number.isInteger(index) && index >= 0 ? steers[index] : undefined;
+    }
+    const attIndex = Number(message?.attIndex);
+    const att =
+      item && Array.isArray(item.attachments) && Number.isInteger(attIndex)
+        ? item.attachments[attIndex]
+        : undefined;
+    if (!att || typeof att.dataUrl !== 'string') {
+      return;
+    }
+    const file = await this.materialiseUserImage(att);
+    if (file) {
+      void vscode.commands.executeCommand('vscode.open', vscode.Uri.file(file));
+    }
+  }
+
+  /**
+   * Write one sent image's bytes to a temp file and return its path, or null when the
+   * data URL is not a supported image. The name is `<base>-<sha1 first 8>.<ext>`:
+   * deterministic in the bytes, so the same image opened twice is one file (and one
+   * editor tab), while two different images that share a name stay apart.
+   *
+   * The copy is a **temp copy on purpose**: a sent attachment carries no path (a paste
+   * has none at all, a picked file kept only its name), so a copy is the only thing
+   * VS Code's image viewer can open. The OS may clear the temp dir; a click writes the
+   * file again.
+   */
+  private async materialiseUserImage(att: UserAttachment): Promise<string | null> {
+    const match = /^data:(image\/[a-z0-9.+-]+);base64,(.+)$/s.exec(att.dataUrl);
+    if (!match) {
+      return null;
+    }
+    const mime = match[1].toLowerCase();
+    const ext =
+      mime === 'image/png'
+        ? 'png'
+        : mime === 'image/jpeg' || mime === 'image/jpg'
+          ? 'jpg'
+          : mime === 'image/gif'
+            ? 'gif'
+            : mime === 'image/webp'
+              ? 'webp'
+              : '';
+    if (!ext) {
+      return null;
+    }
+    let bytes: Buffer;
+    try {
+      bytes = Buffer.from(match[2], 'base64');
+    } catch {
+      return null;
+    }
+    if (bytes.length === 0) {
+      return null;
+    }
+    const hash = crypto.createHash('sha1').update(bytes).digest('hex').slice(0, 8);
+    // The base name is the attachment's own, stripped of any extension and of the
+    // characters a file name cannot carry on either platform.
+    const raw =
+      String(att.name || '')
+        .replace(/\.[a-z0-9]+$/i, '')
+        .replace(/[^\w.\- ]+/g, '_')
+        .trim()
+        .slice(0, 60) || 'image';
+    const dir = path.join(os.tmpdir(), 'spinney-images');
+    const file = path.join(dir, `${raw}-${hash}.${ext}`);
+    try {
+      await fs.promises.mkdir(dir, { recursive: true });
+      if (!fs.existsSync(file)) {
+        await fs.promises.writeFile(file, bytes);
+      }
+      return file;
+    } catch (err) {
+      this.outputLog(`[image] open failed: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
+  }
+
+  /**
    * Edit one turn's user prompt — the pencil beside a card's pinned ask
    * (`editUserMessage` from `media/main.js`). The edited text becomes a **new** user turn
    * branching from the edited node's *parent*, carrying that node's own image
@@ -6600,6 +6766,20 @@ export class ChatViewProvider implements ControlHost, RuntimeHost {
         // back into the node instead of continuing the conversation. An omitted
         // `nodeId` cancels every run of this session (the pre-P3 behaviour).
         rt.stop(typeof message.nodeId === 'string' && message.nodeId ? message.nodeId : undefined);
+        return;
+      case 'steer':
+        // The composer's Steer button (Stop's own button while the box holds content):
+        // a steering message into the focus node — the live run's next boundary, or a
+        // wake of the node when it has no live run. The composer is cleared only when
+        // the runtime accepted it; a message the turn ends before delivering comes
+        // back through `composerRestore`.
+        void this.steerIn(rt, String(message.text ?? ''), message.attachments ?? []);
+        return;
+      case 'openImage':
+        // A click on an image inside a user bubble (the opening ask or a steer bubble):
+        // the webview names the bubble by coordinates and the host opens its own copy
+        // of the bytes in a VS Code tab (materialised under the temp dir).
+        void this.openUserImage(session.id, message);
         return;
       case 'setModel':
         // The value is a card id (the dropdown's option value); `setModel` heals

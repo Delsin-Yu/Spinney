@@ -3,6 +3,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import type { ModelCard } from '../agent/models';
+import { STEER_INTERRUPTED_TEXT, isSteerAbort } from '../agent/steer';
 import { AgentTool, FileWriteEvent, ToolDefinition, ToolRunContext } from '../agent/types';
 import type { BackgroundAccess } from '../chat/backgroundHub';
 import { clipText } from '../text';
@@ -812,6 +813,14 @@ export class ToolRegistry {
       const ctx: ToolRunContext | undefined = this.fileWrites ? { onFileWritten: this.fileWrites } : undefined;
       return await tool.execute(args, signal, ctx);
     } catch (err) {
+      // A steering message cut this call short: "Error: aborted" would read to the
+      // model as a failure of the tool, so the one neutral sentence takes its place.
+      // The tools that handle the interrupt themselves (`exec_command` moving a
+      // foreground command to the background, `wait_for_command`) return normally and
+      // never reach this line.
+      if (isSteerAbort(signal)) {
+        return STEER_INTERRUPTED_TEXT;
+      }
       return `Error: ${err instanceof Error ? err.message : String(err)}`;
     }
   }

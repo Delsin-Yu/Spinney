@@ -172,7 +172,7 @@ export interface FileAccess {
 
 /** One entry of the UI transcript, persisted so a session restores its view. */
 export interface DisplayItem {
-  kind: 'user' | 'assistant' | 'tool' | 'notice' | 'background' | 'harness';
+  kind: 'user' | 'assistant' | 'tool' | 'notice' | 'background' | 'harness' | 'steer';
   id?: string;
   text?: string;
   thinking?: string;
@@ -256,6 +256,12 @@ export interface DisplayItem {
   producer?: 'background' | 'subagent' | 'session';
   /** For a background notice card: the status phrase, e.g. "finished with exit code 0". */
   doneText?: string;
+  // `kind:'steer'` — a steering message the user sent into work that was still going
+  // on (`docs/agents/invariants/steering.md`): `text` is the user's own words,
+  // `attachments` the images that travelled with it. It is engraved in the flow where
+  // it entered the history (never the pinned ask, never folded into a step group), and
+  // it is **not** a `kind:'user'` item on purpose: everything after the first `user`
+  // item is dropped by the renderer, so a steer stored as one would vanish on repaint.
 }
 
 /** One turn (block) in the session tree. */

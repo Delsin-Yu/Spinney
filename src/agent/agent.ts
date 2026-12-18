@@ -46,6 +46,13 @@ const IMAGE_NEEDS_VISION =
 const IMAGE_FOREIGN_UPLOAD =
   '[image hidden: it was uploaded to a provider that this model cannot read from]';
 import * as prompt from './prompt';
+import {
+  STEER_ABORT,
+  STEER_INTERRUPTED_TEXT,
+  STEER_NOT_RUN_TEXT,
+  SteerEntry,
+  isSteerAbort,
+} from './steer';
 import { ToolCapabilities, interceptedDefinitions } from './tools';
 import { formatDuration } from '../duration';
 import { perf } from '../perf';
@@ -526,6 +533,19 @@ export class Agent {
   private cancelled = false;
   private lastTurnInterrupted = false;
   private lastInterruptedTools: InterruptedToolCall[] = [];
+  /**
+   * Steering messages the user sent into this running turn, waiting for the next
+   * boundary. `drainSteer` pushes them at the top of a round; whatever the turn ends
+   * without delivering is handed back by `takePendingSteers`, so the runtime can
+   * return the text to the composer (a steer the model never saw leaves no trace).
+   */
+  private pendingSteer: SteerEntry[] = [];
+  /**
+   * The current step's own abort controller (a request round or one tool call).
+   * `steer` aborts this one with `STEER_ABORT`; Stop aborts the turn controller, which
+   * aborts the step through it. Null between steps.
+   */
+  private stepController: AbortController | null = null;
   /** Images attached by read_image this turn; flushed as a user content block. */
   private pendingImages: PendingImage[] = [];
   /**
@@ -968,6 +988,113 @@ export class Agent {
     return signal.aborted || this.cancelled;
   }
 
+  /**
+   * Queue a steering message for the running turn and cut the current step short.
+   *
+   * Returns false when this agent is not running a turn — the caller then routes to
+   * the re-awake path (an injected turn on the node) instead. A steer never cancels
+   * anything: the turn keeps going, the background jobs stay alive, and a sub-agent
+   * batch that was being waited on keeps running.
+   */
+  steer(entry: SteerEntry): boolean {
+    if (!this.isRunning) {
+      return false;
+    }
+    this.pendingSteer.push(entry);
+    // The step the loop is waiting on: the stream being received, or the tool call in
+    // flight. Between steps it is null, and the entry simply waits at the boundary
+    // (the top of the next round drains it before the request).
+    this.stepController?.abort(STEER_ABORT);
+    return true;
+  }
+
+  /**
+   * The steering entries that never made it into the history (the turn ended first).
+   * The runtime calls this in `finishTurn` and returns each to the composer: a steer
+   * the model never saw leaves no bubble and no message behind.
+   */
+  takePendingSteers(): number[] {
+    if (this.pendingSteer.length === 0) {
+      return [];
+    }
+    const ids = this.pendingSteer.map((entry) => entry.id);
+    this.pendingSteer = [];
+    return ids;
+  }
+
+  /**
+   * One step of the turn (a request round, or one tool call) on a signal of its own:
+   * it aborts when the turn does (Stop, carrying the turn's reason) and can be aborted
+   * alone by a steering message without ending the turn.
+   */
+  private beginStep(turnSignal: AbortSignal): { signal: AbortSignal; end: () => void } {
+    const controller = new AbortController();
+    const onTurnAbort = () => controller.abort(turnSignal.reason);
+    if (turnSignal.aborted) {
+      onTurnAbort();
+    } else {
+      turnSignal.addEventListener('abort', onTurnAbort, { once: true });
+    }
+    this.stepController = controller;
+    let ended = false;
+    return {
+      signal: controller.signal,
+      end: () => {
+        if (ended) {
+          return;
+        }
+        ended = true;
+        turnSignal.removeEventListener('abort', onTurnAbort);
+        if (this.stepController === controller) {
+          this.stepController = null;
+        }
+      },
+    };
+  }
+
+  /**
+   * Push every queued steering message into the history as its own `user` message and
+   * report where it landed (`steerDelivered`). Called at the top of a round only:
+   * after the whole tool batch of the last one, never inside the
+   * `assistant(tool_calls) -> tool(...)` window.
+   */
+  private drainSteer(): void {
+    if (this.pendingSteer.length === 0) {
+      return;
+    }
+    const entries = this.pendingSteer.splice(0);
+    for (const entry of entries) {
+      this.messages.push({ role: 'user', content: entry.content });
+      this.onEvent({ type: 'steerDelivered', id: entry.id });
+    }
+  }
+
+  /**
+   * Answer one tool call a steering message cut short. `announceStart` says whether the
+   * step row still has to be announced: a call that never started needs its
+   * `toolStart`, while one aborted mid-run already emitted it and only lacks its end.
+   */
+  private commitSteerToolResponse(
+    call: ToolCall,
+    index: number | undefined,
+    content: string,
+    announceStart: boolean,
+    ms: number,
+  ): void {
+    if (announceStart) {
+      this.onEvent({
+        type: 'toolStart',
+        id: call.id,
+        name: call.function.name,
+        args: call.function.arguments,
+        index,
+        startedAt: Date.now(),
+      });
+    }
+    this.onEvent({ type: 'toolEnd', id: call.id, name: call.function.name, content, ms });
+    this.messages.push({ role: 'tool', tool_call_id: call.id, content });
+  }
+
   /** Immediately stop the running turn: abort the stream and reject further work. */
   cancel(): void {
     this.cancelled = true;
@@ -991,6 +1118,10 @@ export class Agent {
   private armTurn(): AbortSignal {
     this.isRunning = true;
     this.cancelled = false;
+    // A turn starts with no steering message in flight: an entry left over belongs to
+    // the turn that ended before delivering it (`takePendingSteers` hands it back).
+    this.pendingSteer = [];
+    this.stepController = null;
     // Discard any image attached in a previously interrupted turn (it was never
     // flushed as a user block, so it must not leak into this turn). The per-turn
     // upload record goes with it: from this turn on, the provider's provenance is
@@ -1118,10 +1249,44 @@ export class Agent {
         if (this.isStopped(signal)) {
           throw new Error('interrupted');
         }
+        // A steering message that arrived between steps — or that cut the previous
+        // round / tool call short — enters the history here, at a boundary and before
+        // the next request. This is the only place the loop drains it: a `user` message
+        // after a complete tool batch is valid, while one inside the
+        // `assistant(tool_calls) -> tool(...)` window would delete the block on
+        // `sanitizeMessages` (`docs/agents/invariants/conversation-validity.md`).
+        this.drainSteer();
 
         this.onEvent({ type: 'status', text: vscode.l10n.t('Thinking…') });
         const reqStart = Date.now();
-        const { message: assistant, indices, usage } = await this.requestRound(signal, budget);
+        // The round runs on its own **step signal**: a steering message aborts that one
+        // (cutting the request short) without touching the turn's own signal, which is
+        // what keeps Stop and Steer two different things all the way down.
+        const requestStep = this.beginStep(signal);
+        let round: { message: ChatMessage; indices: number[]; usage?: Usage };
+        try {
+          round = await this.requestRound(requestStep.signal, budget);
+        } catch (err) {
+          requestStep.end();
+          if (!isSteerAbort(requestStep.signal) || this.isStopped(signal)) {
+            throw err;
+          }
+          // Steering cut the stream short. Keep whatever the model had already written
+          // as its own checkpoint (the same rule a Stop and a re-issued request follow)
+          // and go on to the next round, where the steer message is drained ahead of
+          // the request. The turn is not interrupted: nothing is marked, nothing ends.
+          if (err instanceof InterruptedError) {
+            this.pushCheckpoint(err.content, err.reasoning);
+          }
+          perf(
+            () =>
+              `steer-round ${Date.now() - reqStart}ms msgs=${this.messages.length} ` +
+              `checkpoint=${err instanceof InterruptedError ? err.content.length + err.reasoning.length : 0}`,
+          );
+          continue;
+        }
+        requestStep.end();
+        const { message: assistant, indices, usage } = round;
         perf(
           () =>
             `assistant-round ${Date.now() - reqStart}ms msgs=${this.messages.length} ` +
@@ -1138,11 +1303,39 @@ export class Agent {
         }
 
         if (assistant.tool_calls && assistant.tool_calls.length > 0) {
+          // Each call runs on a step signal of its own. A steering message aborts the
+          // call in flight and ends the batch there: the calls that never started are
+          // **not** run, but every `tool_call_id` still gets its `tool` response — the
+          // API refuses a `tool_calls` block with an unanswered id, so the batch cannot
+          // just stop.
+          let steered = false;
           for (let i = 0; i < assistant.tool_calls.length; i++) {
+            const call = assistant.tool_calls[i];
             if (this.isStopped(signal)) {
               throw new Error('interrupted');
             }
-            await this.executeToolCall(assistant.tool_calls[i], signal, indices[i]);
+            if (steered) {
+              this.commitSteerToolResponse(call, indices[i], STEER_NOT_RUN_TEXT, true, 0);
+              continue;
+            }
+            const step = this.beginStep(signal);
+            const startedAt = Date.now();
+            try {
+              await this.executeToolCall(call, step.signal, indices[i]);
+            } catch (err) {
+              step.end();
+              if (!isSteerAbort(step.signal) || this.isStopped(signal)) {
+                throw err;
+              }
+              // The call announced its start and then threw on the interrupt (a
+              // provider handler, say): only its response is missing.
+              this.commitSteerToolResponse(call, indices[i], STEER_INTERRUPTED_TEXT, false, Date.now() - startedAt);
+            }
+            const wasSteered = isSteerAbort(step.signal) && !this.isStopped(signal);
+            step.end();
+            if (wasSteered) {
+              steered = true;
+            }
           }
           // Completion signals (background terminals / async sub-agents) queue up
           // while this turn runs. They are injected here — after the **whole**
@@ -1225,6 +1418,7 @@ export class Agent {
     } finally {
       this.isRunning = false;
       this.abortController = null;
+      this.stepController = null;
     }
   }
 

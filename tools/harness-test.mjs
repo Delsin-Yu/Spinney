@@ -59,7 +59,7 @@ import * as path from 'node:path';
 // ---------------------------------------------------------------------------
 
 const EXT_ID = 'de-yu.spinney';
-const SUITES = ['health', 'sessions', 'concurrency', 'navigation', 'background', 'signals', 'branch', 'sessionPrompt', 'selftest'];
+const SUITES = ['health', 'sessions', 'concurrency', 'navigation', 'background', 'signals', 'branch', 'sessionPrompt', 'steer', 'selftest'];
 const DEFAULT_TIMEOUT_SEC = 180;
 const DEFAULT_INTERVAL_MS = 250;
 /** How long a suite waits for a turn's transcript dump to appear. */
@@ -106,6 +106,9 @@ Suites:
   sessionPrompt  POST /session/message into a session: 409 with the ways out while it
                 runs a turn, 200 starting a NEW turn once it is idle, 409 for an
                 unknown session / node
+  steer         POST /steer into a live turn: the message reaches the node's own history
+                (its dump carries the marker and the steer preamble), no node is created,
+                and the turn runs on to its normal end
   selftest      pure-logic checks of this script's own helpers (needs no window)
 
 Options:
@@ -784,6 +787,7 @@ function makeClient(target) {
     continueFrom: (payload) => request('POST', '/continue', payload),
     sessionMessage: (payload) => request('POST', '/session/message', payload),
     stop: (payload) => request('POST', '/stop', payload),
+    steer: (payload) => request('POST', '/steer', payload),
   };
 }
 
@@ -1030,6 +1034,19 @@ function branchStartPrompt(runId, ms = 12000) {
   return (
     `HARNESS-TEST ${runId} BR1: call the exec_command tool exactly once with ${args} ` +
     '(no other arguments), wait for it to finish, then reply with the single word "DONE". ' +
+    'Do not call any other tool.'
+  );
+}
+
+/**
+ * The steer suite's prompt: a long foreground command that the steering message cuts
+ * short. Same shape as `longRunPrompt`, with a word the steer instruction can refer to.
+ */
+function steerStartPrompt(runId, ms = 40000) {
+  const args = JSON.stringify({ command: sleepCmd(ms), title: 'A slow command a steering message can cut' });
+  return (
+    `HARNESS-TEST ${runId} ST: call the exec_command tool exactly once with ${args} ` +
+    '(no other arguments), wait for it to finish, then reply with the single word "ok". ' +
     'Do not call any other tool.'
   );
 }
@@ -2535,6 +2552,122 @@ async function suiteSelftestAll(cx) {
 
 
 // ---------------------------------------------------------------------------
+// Suite: steer — POST /steer into a live turn (`docs/agents/invariants/steering.md`)
+// ---------------------------------------------------------------------------
+
+/**
+ * A steering message against a live turn, over the control plane:
+ *
+ *  - `POST /steer` exists and refuses an unknown session (409), not 404 `unknown route`;
+ *  - accepted into a running node (`delivered: 'turn'`), the message reaches that
+ *    node's **own** history: its transcript dump carries the marker and the model-facing
+ *    steering preamble;
+ *  - no node was created (the steer is not a new turn), and the turn ran on to its
+ *    normal end (the session goes idle on its own — no `/stop` was sent).
+ */
+async function suiteSteer(cx) {
+  const checks = makeChecks();
+  const name = 'steer';
+
+  // Route gate: on a host without the route an unknown session answers 404 `unknown
+  // route`; with it, the runtime's own 409. Nothing is running in that session, so the
+  // probe can never touch a real run.
+  const probe = await cx.client.steer({ sessionId: `harness-test-probe-${cx.runId}`, message: 'probe' });
+  const routeKnown = !(probe.status === 404 && /unknown route/i.test(String(probe.body?.error ?? '')));
+  if (!routeKnown) {
+    return suiteResult(
+      name,
+      'SKIP',
+      `missing capability: POST /steer is unknown (HTTP ${probe.status}: ${probe.body?.error ?? 'unknown route'})`,
+      checks,
+    );
+  }
+  checks.check(
+    'POST /steer is present',
+    routeKnown,
+    `probe → HTTP ${probe.status}${probe.body?.error ? `: ${probe.body.error}` : ''}`,
+  );
+  checks.check('an unknown session is refused (409)', probe.status === 409, `HTTP ${probe.status}`);
+
+  const started = await startSession(cx, { label: 'ST', prompt: steerStartPrompt(cx.runId) });
+  if (started.fail) {
+    return suiteResult(name, 'FAIL', started.fail, checks);
+  }
+  if (started.skip) {
+    return suiteResult(name, 'SKIP', started.skip, checks);
+  }
+  const sessionId = started.sessionId;
+  const nodeId = started.nodeId;
+  if (!nodeId) {
+    return suiteResult(name, 'FAIL', 'POST /session/start reported no first node', checks);
+  }
+
+  const live = await pollState(
+    cx,
+    (state) => (sessionRunningNodes(state, sessionId).includes(nodeId) ? true : undefined),
+    Math.min(cx.flags.timeoutMs, 30000),
+  );
+  if (!live.ok) {
+    return suiteResult(
+      name,
+      'SKIP',
+      `inconclusive: node ${nodeId} never reported a live run (the first prompt may have finished before the first poll)`,
+      checks,
+    );
+  }
+  const nodesBefore = sessionMap(live.state).get(sessionId)?.nodes;
+
+  const marker = `HARNESS-TEST ${cx.runId} ST-STEER`;
+  const steer = await cx.client.steer({
+    sessionId,
+    nodeId,
+    message: `${marker}: the slow command is done — reply with the single word "STEERED" and call no tool.`,
+  });
+  checks.check(
+    'POST /steer into the running node is accepted',
+    steer.status === 200 && steer.body?.ok === true,
+    `HTTP ${steer.status}${steer.body?.error ? `: ${steer.body.error}` : ''} delivered=${steer.body?.delivered}`,
+  );
+  checks.check(
+    'the receipt names where the message went',
+    steer.body?.delivered === 'turn' || steer.body?.delivered === 'wake',
+    `delivered=${JSON.stringify(steer.body?.delivered)}`,
+  );
+
+  const idle = await waitForSessionIdle(cx, sessionId, { budgetMs: Math.min(cx.flags.timeoutMs, 120000) });
+  if (!idle) {
+    return suiteResult(name, 'SKIP', 'the steered turn never settled to idle within the suite budget', checks);
+  }
+  checks.check('the steered turn ran on to its own end (the session went idle)', true);
+
+  const after = await cx.client.state();
+  const nodesAfter = sessionMap(after.body).get(sessionId)?.nodes;
+  checks.check(
+    'no node was created by the steering message',
+    nodesBefore == null || nodesAfter == null || nodesAfter === nodesBefore,
+    `nodes ${String(nodesBefore)} → ${String(nodesAfter)}`,
+  );
+
+  const read = await readTranscript(cx, sessionId, nodeId);
+  if (read.skip) {
+    checks.subskip('steer message lands in the node own history', read.skip);
+  } else {
+    const texts = userTexts(read.parsed);
+    checks.check(
+      'the steering marker is in the node own history',
+      texts.some((t) => t.includes(marker)),
+      `${texts.length} user message(s)`,
+    );
+    checks.check(
+      'the model-facing steering preamble travels with it',
+      texts.some((t) => t.includes('[Harness] The user sent this steering message')),
+    );
+    checks.check('the dump belongs to that same node', read.parsed.meta?.nodeId === nodeId, `meta.nodeId=${read.parsed.meta?.nodeId}`);
+  }
+  return suiteResult(name, 'PASS', `POST /steer delivered ${String(steer.body?.delivered)}`, checks);
+}
+
+// ---------------------------------------------------------------------------
 // Suite: sessionPrompt — POST /session/message starts one turn in a session
 // ---------------------------------------------------------------------------
 
@@ -2701,6 +2834,7 @@ const SUITE_FNS = {
   signals: suiteSignals,
   branch: suiteBranch,
   sessionPrompt: suiteSessionPrompt,
+  steer: suiteSteer,
   selftest: suiteSelftestAll,
 };
 

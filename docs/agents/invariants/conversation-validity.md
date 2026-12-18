@@ -12,6 +12,11 @@
   - `read_image` uploads (`agent.ts`, the `pendingImages` block): the tool responses must
     come first, then the image content block (an image block is only valid in a `user`
     message).
+- A **steering message** is the third precedent and follows the same rule: `Agent.drainSteer`
+  pushes it as a `user` message at the top of a round — after the whole tool batch of the
+  last one, never inside its window — and the batch a steer cut short still answers for
+  every `tool_call_id` (`STEER_NOT_RUN_TEXT` for the calls that never started,
+  `STEER_INTERRUPTED_TEXT` for the one aborted mid-run). Body: `steering.md`.
 - **Injection position rule:** the signals go after *all* tool responses of the batch — never
   between an `assistant(tool_calls)` and its `tool` messages. `Agent.sanitizeMessages`
   (`agent.ts:266`) walks that window (`agent.ts:300-321`), `break`s on the first non-matching

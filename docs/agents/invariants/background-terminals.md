@@ -455,6 +455,18 @@
   the hub's per-`(session, node)` registries), so the control plane — and the `background`
   acceptance suite — can verify ownership survived a view move. The `kind:'bg'` cards are
   display-only and never appear there.
+- **A foreground command a steering message cuts short is promoted, not killed.**
+  `runForeground`'s abort handler tells a steer abort from Stop's by
+  `isSteerAbort(signal)` (`signal.reason === STEER_ABORT`, `src/agent/steer.ts`): with a
+  hub to hand it to, the command goes through the same `promote()` path the foreground
+  slice uses (it becomes a node job with a card, an id and its normal completion
+  notice — the process is alive and keeps running), and the result is the steer
+  promotion whose first line is still the frozen `[command moved to background: id N]`
+  while the second names the steering message and the turn it let continue. A plain
+  Stop abort still kills the tree and answers `[command was interrupted after …]`. The
+  sync `spawn_agents` / `send_agent_message` waits race `steerEscapeSignal(signal)` and
+  escape to the background delivery on a steer instead of killing their children
+  (`runSubAgent` ignores a steer abort). Body: `docs/agents/invariants/steering.md`.
 - **A background terminal cannot drive an immediate window reload.** `POST /reload-window`
   refuses while any sub-agent or **node** background terminal is live (`controlReloadWindow` →
   `anyRunningBackground()` → `hasRunningNodeBackground()`; a `detached` job is fire-and-forget and

@@ -451,6 +451,20 @@ button.icon-btn {
   background: #c94f4f;
 }
 
+/* The same button **while steering is active** — the box holds content and the node is
+   running or locked (`updateComposerButtons` sets the label and the `.steer` class). It
+   is green on purpose: red is Stop's colour and the accent is Send's, and a steer is
+   neither a stop nor a send. With an empty box the button is red **Stop** again. */
+#stop-btn.steer {
+  background: var(--success);
+  border-color: var(--success);
+  color: #fff;
+}
+
+#stop-btn.steer:hover {
+  background: color-mix(in srgb, var(--success) 82%, #fff);
+}
+
 .msg {
   max-width: 92%;
   padding: 8px 11px;
@@ -2676,6 +2690,8 @@ body.vscode-high-contrast-light {
   border-radius: 6px;
   display: block;
   object-fit: cover;
+  /* A sent image is a click away from a VS Code tab (`openImage` in media/main.js). */
+  cursor: pointer;
 }
 
 .hidden {
@@ -3105,7 +3121,9 @@ body.panning #tree-canvas {
   text-overflow: ellipsis;
 }
 
-#tree-canvas.hide-images .node-work .msg.user .msg-imgs {
+/* The hide rule is for the composer-mirroring bubbles; a **steering** bubble travels in
+   the log but its images really were sent (like the pinned ask's), so it keeps them. */
+#tree-canvas.hide-images .node-work .msg.user:not(.steer) .msg-imgs {
   display: none;
 }
 
@@ -3291,6 +3309,68 @@ body.panning #tree-canvas {
 }
 
 .node-ask .msg.user.prompt .answer del {
+  color: color-mix(in srgb, var(--user-fg) 75%, transparent);
+}
+
+/* A **steering message**: the user's message in the middle of a node's flow, where it
+   entered the history (`addSteerBubble` in media/main.js). It is the same blue rounded
+   bubble the pinned ask wears — `.msg.user` paints it, these rules give it the ask's
+   inner geometry and Markdown palette — but it lives in `.node-work`, closes the step
+   group it interrupted and is never folded into one. */
+.node-work .msg.user.steer {
+  align-self: stretch;
+  max-width: 100%;
+  border-radius: var(--radius);
+  margin: 2px 0;
+}
+
+.node-work .msg.user.steer .answer {
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-wrap: break-word;
+}
+
+.node-work .msg.user.steer .answer code,
+.node-work .msg.user.steer .answer pre,
+.node-work .msg.user.steer .answer th {
+  background: color-mix(in srgb, var(--user-fg) 14%, transparent);
+}
+
+.node-work .msg.user.steer .answer code,
+.node-work .msg.user.steer .answer pre,
+.node-work .msg.user.steer .answer th,
+.node-work .msg.user.steer .answer td {
+  border-color: color-mix(in srgb, var(--user-fg) 34%, transparent);
+}
+
+.node-work .msg.user.steer .answer pre code {
+  color: var(--user-fg);
+}
+
+.node-work .msg.user.steer .answer blockquote {
+  background: color-mix(in srgb, var(--user-fg) 10%, transparent);
+  border-left-color: color-mix(in srgb, var(--user-fg) 55%, transparent);
+  color: color-mix(in srgb, var(--user-fg) 85%, transparent);
+}
+
+.node-work .msg.user.steer .answer hr {
+  border-top-color: color-mix(in srgb, var(--user-fg) 34%, transparent);
+}
+
+.node-work .msg.user.steer .answer h1,
+.node-work .msg.user.steer .answer h2,
+.node-work .msg.user.steer .answer h3,
+.node-work .msg.user.steer .answer h4,
+.node-work .msg.user.steer .answer h5,
+.node-work .msg.user.steer .answer h6 {
+  color: var(--user-fg);
+}
+
+.node-work .msg.user.steer .answer h1 {
+  border-bottom-color: color-mix(in srgb, var(--user-fg) 34%, transparent);
+}
+
+.node-work .msg.user.steer .answer del {
   color: color-mix(in srgb, var(--user-fg) 75%, transparent);
 }
 

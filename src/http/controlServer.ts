@@ -19,6 +19,9 @@
  *   7. `POST /session/message` send a prompt into one session and start a turn
  *                              there (409 while that session cannot take one)
  *   8. `POST /stop`            cancel a node's run (or every run of a session)
+ *      `POST /steer`           a steering message into one node's live run — or wake
+ *                              that node with it when it has no live run. Never a
+ *                              union kill: background jobs and sub-agents keep running.
  *   9. `POST /reload-window`   ask VS Code to reload this window (202; the reply
  *                              is observed as a *new* instance on the other side).
  *                              `idle: true` queues it instead: the window reloads
@@ -112,6 +115,11 @@ export interface ControlResult {
   deferred?: boolean;
   /** `POST /stop`: how many agents (one per run) were cancelled. */
   stopped?: number;
+  /**
+   * `POST /steer`: where the message went — `turn` into a live run (delivered at its
+   * next boundary) or `wake` (the node had no live run and was woken by it).
+   */
+  delivered?: 'turn' | 'wake';
 }
 
 export interface WaitForFinishOptions {
@@ -136,6 +144,13 @@ export interface ControlHost {
    * session that is unknown is refused (409); nothing running is `stopped: 0`.
    */
   controlStop(opts: { sessionId?: string; nodeId?: string }): Promise<ControlResult>;
+  /**
+   * Steer one node (`POST /steer`): a steering message into the node's live run (at
+   * its next boundary) or a wake of the node when it has no live run. Never a union
+   * kill — background jobs and sub-agents keep running. An unknown session or node is
+   * refused (409), and so is a message the runtime did not accept.
+   */
+  controlSteer(opts: { sessionId?: string; nodeId?: string; message: string }): Promise<ControlResult>;
   /**
    * Start a session and optionally send a caller-supplied prompt as its first
    * turn. Without `sessionId` a fresh session is created (and titled from the
@@ -382,6 +397,16 @@ export class ControlServer implements vscode.Disposable {
         const result = await this.host.controlStop({
           sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
           nodeId: typeof body.nodeId === 'string' ? body.nodeId : undefined,
+        });
+        send(result.ok ? 200 : 409, result);
+        return;
+      }
+      if (route === 'POST /steer') {
+        const body = await this.readBody(req);
+        const result = await this.host.controlSteer({
+          sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+          nodeId: typeof body.nodeId === 'string' ? body.nodeId : undefined,
+          message: typeof body.message === 'string' ? body.message : '',
         });
         send(result.ok ? 200 : 409, result);
         return;

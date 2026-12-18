@@ -239,6 +239,11 @@ const TURN_MESSAGES = [
     ],
   },
   { type: 'backgroundNotice', nodeId: NODE_ID, item: { id: 'smoke-bg', name: 'smoke', doneText: 'done', content: 'x' } },
+  // A steering message: the bubble lands in the flow (never the pinned ask, never a
+  // step group), and an undelivered one comes back to the composer through
+  // `composerRestore` (prepended to whatever the box holds).
+  { type: 'steer', nodeId: NODE_ID, item: { kind: 'steer', text: 'smoke steer', attachments: [] } },
+  { type: 'composerRestore', text: 'smoke steer back', attachments: [] },
   // The **window-global** dock: every session's jobs, each tagged with its session. A
   // tab that does not own the job still shows its row (the detailed checks — rows,
   // labels, kill / ✕ / clear, and that the per-node cards are untouched — are further
@@ -1418,6 +1423,147 @@ if (contextLabel !== 'ctx 50%') {
   if (input.disabled || attach.disabled) {
     problems.push('the composer stays disabled after the node reported no unfinished work');
   }
+}
+
+// The **Steer** button: the composer's bottom-right button is Stop while the view focus
+// node is doing something (streaming or locked) and the box is empty, and turns into
+// Steer as soon as the box holds something. One button, two meanings: a click with
+// content posts `steer` (the message goes into the work that is going on), without it
+// posts `stop`, and a steering message the turn ended before delivering comes back to
+// the box through `composerRestore` — prepended to whatever is typed there now.
+{
+  const input = elementById('input');
+  const stop = elementById('stop-btn');
+  const send = elementById('send-btn');
+  const hidden = (element) => element.classList.contains('hidden');
+  const typeInto = (value) => {
+    input.value = value;
+    if (typeof input._listeners?.input === 'function') input._listeners.input({ target: input });
+  };
+  const state = (running, locked) =>
+    dispatch({
+      type: 'state',
+      busy: running.length > 0,
+      status: '',
+      sessionId: 'smoke-session',
+      runningNodes: running,
+      lockedNodes: locked,
+    });
+  const click = (element) => {
+    if (typeof element._listeners?.click === 'function') {
+      element._listeners.click({ preventDefault() {}, stopPropagation() {} });
+    }
+  };
+  // 1. A streaming node with an empty box: Stop, and a click posts `stop`.
+  typeInto('');
+  state([NODE_ID], []);
+  if (stop.classList.contains('steer')) {
+    problems.push('the Stop button shows as Steer with an empty box');
+  }
+  if (stop.textContent !== 'Stop') {
+    problems.push(`the Stop button reads ${JSON.stringify(stop.textContent)} with an empty box`);
+  }
+  let before = posted.length;
+  click(stop);
+  if (!posted.slice(before).some((m) => m.type === 'stop')) {
+    problems.push('a click on Stop with an empty box posted no stop');
+  }
+  // 2. The same node with text in the box: Steer, and a click posts `steer` with the text.
+  typeInto('hold on, try the other way');
+  state([NODE_ID], []);
+  if (!stop.classList.contains('steer')) {
+    problems.push('the Stop button did not turn into Steer with text in the box');
+  }
+  if (stop.textContent !== 'Steer') {
+    problems.push(`the button reads ${JSON.stringify(stop.textContent)} where it should read Steer`);
+  }
+  before = posted.length;
+  click(stop);
+  const steerPost = posted.slice(before).find((m) => m.type === 'steer');
+  if (!steerPost) {
+    problems.push('a click on Steer posted no steer message');
+  } else if (steerPost.text !== 'hold on, try the other way') {
+    problems.push('the steer message does not carry the box text');
+  }
+  if (!hidden(send)) {
+    problems.push('Send stays on screen beside Steer (one button, one meaning)');
+  }
+  // 3. A locked node (no live run) behaves the same: content → Steer, empty → Stop.
+  typeInto('wake up');
+  state([], [NODE_ID]);
+  if (!stop.classList.contains('steer')) {
+    problems.push('a locked node with text in the box does not offer Steer');
+  }
+  typeInto('');
+  state([], [NODE_ID]);
+  if (stop.classList.contains('steer')) {
+    problems.push('a locked node with an empty box offers Steer instead of Stop');
+  }
+  // 4. `composerRestore` prepends: the user may have typed more after pressing Steer.
+  input.value = 'and also check the tests';
+  dispatch({ type: 'composerRestore', text: 'the steer text', attachments: [] });
+  if (input.value !== 'the steer text\nand also check the tests') {
+    problems.push(
+      `\`composerRestore\` left ${JSON.stringify(input.value)} in the input (the steer text must be prepended)`,
+    );
+  }
+  // 5. A steering bubble lands in the flow of its node — never the pinned ask, never a
+  //    step group.
+  state([], []);
+  dispatch({ type: 'steer', nodeId: NODE_ID, item: { kind: 'steer', text: 'a steering message', attachments: [] } });
+  let bubble = null;
+  (function walk(root) {
+    for (const child of (root && root.children) || []) {
+      if (child.classList && child.classList.contains('msg') && child.classList.contains('steer')) bubble = child;
+      walk(child);
+    }
+  })(elementById('tree-canvas'));
+  if (!bubble) {
+    problems.push('a steering message drew no `.msg.user.steer` bubble in the tree');
+  } else if (findByClass(bubble, 'answer') === null) {
+    problems.push('a steering bubble carries no rendered body (`.answer`)');
+  }
+  // 6. A steering message with an image: the thumbnail is clickable and the click names
+  //    the image by coordinates (`openImage`), never sending the data back.
+  dispatch({
+    type: 'steer',
+    nodeId: NODE_ID,
+    item: {
+      kind: 'steer',
+      text: 'with a picture',
+      attachments: [{ dataUrl: 'data:image/png;base64,iVBORw0KGgo=', name: 'pic.png' }],
+    },
+  });
+  let latest = null;
+  (function walk(root) {
+    for (const child of (root && root.children) || []) {
+      if (child.classList && child.classList.contains('msg') && child.classList.contains('steer')) latest = child;
+      walk(child);
+    }
+  })(elementById('tree-canvas'));
+  const thumb = latest ? findByClass(latest, 'msg-img') : null;
+  const thumbClick = thumb && thumb._listeners && thumb._listeners.click;
+  if (!thumb) {
+    problems.push('a steering bubble with an image drew no `.msg-img` thumbnail');
+  } else if (typeof thumbClick !== 'function') {
+    problems.push('a sent image in a steering bubble has no click handler (it cannot be opened)');
+  } else {
+    const beforeOpen = posted.length;
+    thumbClick({ preventDefault() {}, stopPropagation() {} });
+    const openPost = posted.slice(beforeOpen).find((m) => m.type === 'openImage');
+    if (!openPost) {
+      problems.push('clicking a sent image posted no openImage');
+    } else if (
+      openPost.nodeId !== NODE_ID ||
+      openPost.scope !== 'steer' ||
+      typeof openPost.steerIndex !== 'number' ||
+      openPost.attIndex !== 0 ||
+      openPost.dataUrl !== undefined
+    ) {
+      problems.push(`openImage carried ${JSON.stringify(openPost)} (expected coordinates only)`);
+    }
+  }
+  input.value = '';
 }
 
 // --- The composer's two identities, the Send gate and `composerClear` (§4.2/§4.4)

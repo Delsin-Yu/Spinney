@@ -1,4 +1,10 @@
 ## Interrupt / abort / rollback
+- **A steering message cuts a STEP, not the turn.** `beginStep(signal)` gives each request
+  round and each tool call its own controller, aborted by the turn (Stop) or alone by
+  `Agent.steer` with `STEER_ABORT`. The aborted round throws its `InterruptedError` as on a
+  Stop, and `runTurn` keeps the partial output as a checkpoint (`pushCheckpoint`) and
+  **continues** — no `interrupted` event, no interruption notice, no `markInterrupted`. The
+  steer message itself is drained at the top of the next round (`steering.md`).
 - `Agent.cancel()` aborts an `AbortController`; `exec_command` and the SSE stream
   both watch the signal. `apiClient.ts` re-checks the signal before every read and
   after every buffered SSE line.

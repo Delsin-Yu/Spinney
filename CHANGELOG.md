@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Steering messages: a message into work that is still going on.** While the checked-out
+  node runs or owns unfinished work and the input box has text or an image, the composer's
+  bottom-right button becomes **Steer** (`Enter` follows it); the same button with an empty
+  box is still **Stop**. A steer enters the same node — no new card — and cuts the current
+  step short instead of union-killing the node: a streaming request is aborted with its
+  partial output kept as a checkpoint, a running tool call is stopped and every
+  `tool_call_id` of its batch still gets a `tool` response, and a foreground
+  `exec_command` is **moved to the background** with the usual promotion message rather
+  than killed. Background terminals and sub-agents keep running (a sync sub-agent batch
+  escapes to the background delivery). The model reads a `[Harness]` preamble that says
+  the work continues and the tools stay available, the bubble renders as the same blue
+  rounded box as the ask in the middle of the flow (never folded into a step group), and a
+  steer the turn ends before delivering goes back to the input box, in front of what you
+  typed since. A locked or idle node is woken by the message; `POST /steer` is the
+  control-plane verb and `npm run check:steer` is the guard. Body:
+  `docs/agents/invariants/steering.md`.
+- **A sent image opens in VS Code.** Click an image in your own message (the opening ask,
+  or a steering message): the host writes its copy to `os.tmpdir()/spinney-images/` (named
+  by the attachment and a content hash, so the same image is one file) and opens it in an
+  editor tab. Nothing travels back from the webview — the click names the image by
+  coordinates.
 - **The stream that outran the renderer is now measurable.** Three diagnostics answers, all
   silent unless something is wrong: `webview-stream-stats` (once per 10 s while two or more
   nodes stream: messages handled, their total/p50/p90/max handler cost, and the

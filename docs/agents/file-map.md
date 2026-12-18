@@ -259,6 +259,11 @@
   (`spawn_*` / `send_*` / `create_session` / `send_session_prompt` /
   `wait_for_session_idle` / `interrupt_session` / `list_sessions` /
   `list_nodes` / `rename_session` / `read_image`). The prompt text is **not** here — see `prompt.ts`.
+- `src/agent/steer.ts` — the steering-message primitives shared by the loop, the tools
+  and the runtime: the `STEER_ABORT` signal reason + `isSteerAbort`, the model-facing
+  `STEER_PREAMBLE` / `steerLead`, the two tool-response sentences
+  (`STEER_NOT_RUN_TEXT` / `STEER_INTERRUPTED_TEXT`) and the `SteerEntry` shape. Body:
+  `invariants/steering.md`.
 - `src/agent/prompt.ts` — **the system prompt**: both templates, the
   `{{placeholder}}` renderer (plus the unresolved-placeholder guard) and the two
   `AGENTS.md` snapshots (systemwide + workspace, rendered by `agentsMdSection`). One

@@ -49,6 +49,7 @@ import {
   withToolTitleLanguage,
 } from '../agent/types';
 import { ToolCapabilities, interceptedDefinitions } from '../agent/tools';
+import { isSteerAbort, steerLead } from '../agent/steer';
 import {
   IMAGE_BUDGET_RATIO,
   INLINE_REQUEST_BODY_BYTES,
@@ -412,6 +413,44 @@ function batchEscapeNote(limitMs: number): string {
 }
 
 /**
+ * What a steering message leaves a sync sub-agent batch with: the wait ended, the work
+ * did not. The sub-agents keep running (a steer kills nothing), and their summaries
+ * arrive by themselves through the ordinary batch notice — so the model is told to
+ * carry on rather than to wait here.
+ */
+function batchSteerNote(): string {
+  return (
+    'The user sent a steering message while this batch was still running, so it was moved to the background ' +
+    'instead of holding the turn. The sub-agents keep running; the batch notice carries every summary when the ' +
+    'last one finishes. Carry on with the steering message.'
+  );
+}
+
+/**
+ * Resolves `'steer'` the moment a **steering** message aborts this step signal (never
+ * on Stop, which has its own paths). The sync `spawn_agents` / `send_agent_message`
+ * waits race it so a steer hands the batch to the background delivery instead of
+ * holding the turn; the listener is removed by `dispose` once the wait is over.
+ */
+function steerEscapeSignal(signal: AbortSignal): { promise: Promise<'steer'>; dispose: () => void } {
+  let dispose = () => undefined as void;
+  const promise = new Promise<'steer'>((resolve) => {
+    if (isSteerAbort(signal)) {
+      resolve('steer');
+      return;
+    }
+    const onAbort = () => {
+      if (isSteerAbort(signal)) {
+        resolve('steer');
+      }
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    dispose = () => signal.removeEventListener('abort', onAbort);
+  });
+  return { promise, dispose };
+}
+
+/**
  * Messages are persisted **verbatim**. There is deliberately no storage-side
  * content cap any more: what a node stores has to be byte-identical to what was
  * sent to the API, or the provider's prefix cache is lost from the truncated
@@ -611,6 +650,25 @@ export interface SignalNotice {
  * continues). Holds the streaming basis and the coalescing buffers for exactly
  * that node, so a view change can never redirect the stream.
  */
+/**
+ * One steering message the user sent into a running turn, by the id the agent hands
+ * back. `text` / `attachments` are the bubble's (and the composer's, if the turn ends
+ * first); `content` is what the model receives (the preamble included); `sources` is
+ * the provenance of its image parts, made absolute when the message is delivered.
+ */
+export interface SteerDraft {
+  id: number;
+  text: string;
+  attachments: UserAttachment[];
+  content: string | ContentPart[];
+  /**
+   * The image parts' provenance, with **relative** message indexes (the steer message
+   * is index 0 of itself). Delivering the message shifts them by where it landed in
+   * the node's own messages, which is the addressing `imageSources` uses.
+   */
+  sources: ImageSourceEntry[];
+}
+
 export interface TurnRun {
   nodeId: string;
   node: TreeNode;
@@ -656,6 +714,13 @@ export interface TurnRun {
    * behind while this run's own copy of it sits in `items`.
    */
   markerId?: string;
+  /**
+   * The steering messages this run accepted and has not delivered yet, by the id the
+   * agent gives back. A delivered one leaves the map when the agent reports it
+   * (`steerDelivered`); whatever is left in `finishTurn` never reached the model, and
+   * its text goes back to the composer.
+   */
+  steers?: Map<number, SteerDraft>;
   /**
    * Resolves when {@link finishTurn} closed this run — the one fact an orchestrator needs.
    *
@@ -1072,6 +1137,12 @@ private readonly subStreams = new Map<
    * one without asking the DOM which blocks are already on screen.
    */
   private markerSerial = 0;
+  /**
+   * Serial behind a steering message's identity (`SteerDraft.id`): the agent hands the
+   * id back when the message is delivered (the bubble's cue) and when it is not
+   * (`takePendingSteers`, which returns the text to the composer).
+   */
+  private steerSerial = 0;
   /** Background task id -> the `kind:'bg'` card that mirrors it. */
   private readonly bgNodes = new Map<number, string>();
   /** Coalesces background UI refreshes (chatty processes fire onUpdated many times/s). */
@@ -3568,6 +3639,23 @@ private readonly subStreams = new Map<
     // A union kill that hit this node while its turn was winding down: the interrupt
     // message can only be appended now (the turn's own slice was just stored).
     this.flushWritebacks();
+    // A steering message the turn ended before delivering never became part of the
+    // conversation: it goes back to the composer (prepended to what the user has typed
+    // since), with no bubble and no message left behind.
+    const undelivered = run.agent.takePendingSteers();
+    if (undelivered.length > 0 && run.steers) {
+      const back: SteerDraft[] = [];
+      for (const id of undelivered) {
+        const draft = run.steers.get(id);
+        run.steers.delete(id);
+        if (draft) {
+          back.push(draft);
+        }
+      }
+      if (back.length > 0) {
+        this.restoreComposer(back);
+      }
+    }
     if (node && session.nodes[node.id]) {
       this.post({ type: 'nodeUpdate', ...this.nodeStatePatch(node) });
     }
@@ -4017,6 +4105,286 @@ private readonly subStreams = new Map<
     this.post({ type: 'status', text: this.lastStatus });
     void run.agent.sendUserMessage(content, undefined, handoffCard ? handoffCard.handoffNote : undefined);
     return { ok: true, nodeId: run.node.id };
+  }
+
+  // ---- Steering messages ----
+
+  /**
+   * Send a steering message to one node: the user's interjection into work that is
+   * still going on.
+   *
+   * Two paths, one message:
+   *
+   *  - the node has a live run → `Agent.steer` queues it; the agent cuts the current
+   *    step short (the request being streamed, or the tool call in flight) and pushes
+   *    the message into the history at the next boundary, ahead of the next request;
+   *  - the node has no live run → the node is **woken** with an injected turn on
+   *    itself (`beginInjectedTurn`, `fresh: false`): the same node, no new card and no
+   *    view move, with the steering message as the user message of that round.
+   *
+   * Nothing here is a Stop: no `stoppedLines`, no writeback, no background job or
+   * sub-agent is killed, and the turn runs on to its normal end. The bubble appears
+   * when the message really enters the history; a message the turn ends before
+   * delivering goes back to the composer (`composerRestore`) instead.
+   */
+  async steerNode(
+    nodeId: string,
+    text: string,
+    attachments: UserAttachment[] = [],
+  ): Promise<{
+    ok: boolean;
+    code?: 'missing' | 'held' | 'readonly' | 'empty' | 'refused';
+    delivered?: 'turn' | 'wake';
+  }> {
+    const node = this.session.nodes[nodeId];
+    if (!node) {
+      return { ok: false, code: 'missing' };
+    }
+    if (this.host.isHeld()) {
+      this.postNotice(
+        'warning',
+        vscode.l10n.t('An external controller is rebooting the window; please wait a moment.'),
+      );
+      return { ok: false, code: 'held' };
+    }
+    if (this.host.isReadOnly()) {
+      // The provider posts its own read-only sentence; nothing may be written here.
+      return { ok: false, code: 'readonly' };
+    }
+    // A sidecar card is not a conversation of its own (a sub-agent window / a job card
+    // has no history in the API path and no composer): nothing there to steer.
+    if (isSidecar(node)) {
+      return { ok: false, code: 'refused' };
+    }
+    const userText = text.trim();
+    if (!userText && attachments.length === 0) {
+      return { ok: false, code: 'empty' };
+    }
+    // The card this line sends with: the node's own (its recorded card, else the
+    // nearest ancestor's, else the session seed) — for a streaming node that is exactly
+    // the card its request is built with. A steer never freezes a new envelope; it
+    // enters the window the node is already in.
+    const card = this.cardForNode(node);
+    const prepared = await this.buildSteerContent(card, userText, attachments);
+    if ('empty' in prepared) {
+      return { ok: false, code: 'empty' };
+    }
+    const draft: SteerDraft = {
+      id: ++this.steerSerial,
+      text: userText,
+      attachments: prepared.attachments,
+      content: prepared.content,
+      sources: prepared.sources,
+    };
+    // 1. A live run: queue it into the agent, which cuts the current step short.
+    const run = this.runs.get(nodeId);
+    if (run && run.agent.steer({ id: draft.id, content: draft.content })) {
+      (run.steers ?? (run.steers = new Map())).set(draft.id, draft);
+      this.lastStatus = vscode.l10n.t('Steering…');
+      this.post({ type: 'status', text: this.lastStatus });
+      return { ok: true, delivered: 'turn' };
+    }
+    // 2. No live run: wake the node with an injected turn on itself. A window the
+    // provider already refused is refused here too (the same gate a send has), because
+    // the next request of this node would be the same refused request.
+    if (this.contextState(node) === 'full') {
+      this.postNotice(
+        'warning',
+        vscode.l10n.t(
+          'This context window is full, so the request was not sent. Use “Continue with new context” to carry the conversation into a new window.',
+        ),
+      );
+      return { ok: false, code: 'refused' };
+    }
+    if (isCompressNode(node)) {
+      // A compression card is a boundary, not a conversation: what continues it is a
+      // send below it, never a steer.
+      return { ok: false, code: 'refused' };
+    }
+    const wake = this.beginInjectedTurn(node);
+    if (!wake) {
+      // Raced with a run that just started, or the agent is still winding down: try the
+      // live path once more, and otherwise refuse. The composer still holds the text —
+      // it is cleared only when the message is really taken — so nothing is restored.
+      const raced = this.runs.get(nodeId);
+      if (raced && raced.agent.steer({ id: draft.id, content: draft.content })) {
+        (raced.steers ?? (raced.steers = new Map())).set(draft.id, draft);
+        return { ok: true, delivered: 'turn' };
+      }
+      return { ok: false, code: 'refused' };
+    }
+    node.status = 'running';
+    const item: DisplayItem = { kind: 'steer', text: draft.text, attachments: draft.attachments };
+    wake.items.push(item);
+    // The message is pushed right below, so the bubble and the history entry are one
+    // moment — the same rule the mid-turn delivery follows (`steerDelivered`).
+    this.post({ type: 'steer', nodeId: node.id, item });
+    wake.agent.sendUserMessage(draft.content);
+    this.recordSteerSources(wake, draft);
+    this.setBusy(true);
+    this.lastStatus = vscode.l10n.t('Thinking…');
+    this.post({ type: 'status', text: this.lastStatus });
+    this.post({ type: 'nodeUpdate', ...this.nodeStatePatch(node) });
+    this.persistTurn();
+    this.postPath('steer-wake');
+    return { ok: true, delivered: 'wake' };
+  }
+
+  /**
+   * Compose what a steering message sends: the model-facing preamble plus the user's
+   * text, and the image parts the card's transport can carry — the same preparation a
+   * normal send does (`prepareAttachment`: transform first, then upload or inline).
+   *
+   * `empty` means there is nothing left to steer with (images only, and every one was
+   * refused): the caller leaves the composer alone and steers nothing.
+   */
+  private async buildSteerContent(
+    card: ModelCard,
+    userText: string,
+    attachments: UserAttachment[],
+  ): Promise<
+    | { empty: true }
+    | { content: string | ContentPart[]; sources: ImageSourceEntry[]; attachments: UserAttachment[] }
+  > {
+    let kept = attachments;
+    if (kept.length > 0 && !isVisionCard(card)) {
+      const vision = visionCardsLabel();
+      const model = cardDisplayName(card);
+      this.postNotice(
+        'warning',
+        vision
+          ? vscode.l10n.t(
+              'Images are not supported by the current model ({0}). Switch to a vision model ({1}) to attach or paste an image.',
+              model,
+              vision,
+            )
+          : vscode.l10n.t(
+              'Images are not supported by the current model ({0}). No vision model is configured for this harness.',
+              model,
+            ),
+      );
+      kept = [];
+    }
+    if (kept.length === 0) {
+      if (!userText) {
+        return { empty: true };
+      }
+      return { content: steerLead(userText), sources: [], attachments: [] };
+    }
+    const parts: ContentPart[] = [{ type: 'text', text: steerLead(userText) }];
+    const sources: ImageSourceEntry[] = [];
+    const sentAttachments: UserAttachment[] = [];
+    const sent = new Map<ContentPart, { bytes: Buffer; dataUrl: string; transform?: ImageTransformRecord }>();
+    if (card.vision.transport === 'openai') {
+      for (const att of kept) {
+        const prepared = await this.prepareAttachment(att);
+        const part: ContentPart = { type: 'image_url', image_url: { url: prepared.dataUrl } };
+        parts.push(part);
+        sent.set(part, prepared);
+        sentAttachments.push(att);
+      }
+    } else {
+      const failed: string[] = [];
+      // A steer's upload is not the composer's pre-turn upload: it rides the step it is
+      // interrupting, so it gets a signal of its own and never touches `busy`.
+      const uploadSignal = new AbortController().signal;
+      for (const att of kept) {
+        try {
+          const prepared = await this.prepareAttachment(att);
+          const uploaded = await this.clients.upload(card, prepared.bytes, att.name || 'image', uploadSignal);
+          const part: ContentPart = { type: 'file', file_id: uploaded.id };
+          parts.push(part);
+          sent.set(part, prepared);
+          sentAttachments.push(att);
+        } catch (err) {
+          failed.push(att.name || 'image');
+          this.host.output.appendLine(
+            `[image] steer upload failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+      if (failed.length > 0) {
+        this.postNotice(
+          'warning',
+          vscode.l10n.t('Could not upload: {0}. Those images were omitted.', failed.join(', ')),
+        );
+      }
+    }
+    parts.forEach((part, partIndex) => {
+      if (partIndex === 0) {
+        return; // the text part
+      }
+      const prepared = sent.get(part);
+      if (part.type === 'image_url') {
+        sources.push({
+          messageIndex: 0,
+          partIndex,
+          source: {
+            kind: 'inline',
+            dataUrl: part.image_url.url,
+            bytes: prepared ? Buffer.byteLength(prepared.dataUrl, 'utf8') : undefined,
+            transform: prepared?.transform,
+          },
+        });
+      } else if (part.type === 'file') {
+        sources.push({
+          messageIndex: 0,
+          partIndex,
+          source: {
+            kind: 'upload',
+            providerId: card.providerId,
+            fileId: part.file_id,
+            bytes: prepared?.bytes.length,
+            transform: prepared?.transform,
+          },
+        });
+      }
+    });
+    if (sentAttachments.length === 0 && !userText) {
+      return { empty: true };
+    }
+    return { content: parts, sources, attachments: sentAttachments };
+  }
+
+  /**
+   * Write the provenance of a steering message's image parts (`imageSources`), by the
+   * same rule a send follows: the message's position in the node's own stored messages,
+   * and the part's position in it. The position is only knowable once the message is in
+   * the agent's history, which is why it is recorded at delivery — the message the
+   * agent has just pushed is its last one, and the slice `finishTurn` will store starts
+   * at `run.prefixLen`.
+   */
+  private recordSteerSources(run: TurnRun, draft: SteerDraft): void {
+    if (draft.sources.length === 0) {
+      return;
+    }
+    const messages = run.agent.getMessages();
+    const offset = run.fresh ? 0 : run.node.messages.length;
+    const messageIndex = offset + (messages.length - 1 - run.prefixLen);
+    if (messageIndex < 0) {
+      return;
+    }
+    run.node.imageSources = [
+      ...(run.node.imageSources ?? []),
+      ...draft.sources.map((entry) => ({ ...entry, messageIndex: messageIndex + entry.messageIndex })),
+    ];
+  }
+
+  /**
+   * Hand steering messages that never reached the model back to the composer: the text
+   * is prepended to whatever the user has typed since, and the images go back to the
+   * pending attachments. Nothing was rendered for them, so nothing is removed.
+   */
+  private restoreComposer(drafts: SteerDraft[]): void {
+    const text = drafts
+      .map((d) => d.text)
+      .filter((t) => t.trim().length > 0)
+      .join('\n\n');
+    const attachments = drafts.flatMap((d) => d.attachments);
+    if (!text && attachments.length === 0) {
+      return;
+    }
+    this.post({ type: 'composerRestore', text, attachments });
   }
 
   /**
@@ -5502,6 +5870,28 @@ private readonly subStreams = new Map<
           });
         }
         break;
+      case 'steerDelivered': {
+        // A steering message the agent really pushed into its history: this is the
+        // moment its bubble goes in the flow — after the answer / tool batch it cut
+        // short and before the round it opens. Nothing is rendered before this, so a
+        // steer the turn ended without delivering leaves no bubble behind.
+        if (!run) {
+          break;
+        }
+        const draft = run.steers?.get(event.id);
+        run.steers?.delete(event.id);
+        this.flushStreamDeltas(run);
+        this.recordSteerSources(run, draft ?? { id: event.id, text: '', attachments: [], content: '', sources: [] });
+        const item: DisplayItem = {
+          kind: 'steer',
+          text: draft?.text ?? '',
+          ...(draft && draft.attachments.length > 0 ? { attachments: draft.attachments } : {}),
+        };
+        run.items.push(item);
+        this.persistTurn();
+        this.post({ type: 'steer', nodeId: run.nodeId, item });
+        break;
+      }
       case 'done':
         if (run) this.flushStreamDeltas(run);
         // Preserve an informative final status (e.g. loop-limit note) if one was
@@ -5953,18 +6343,26 @@ private readonly subStreams = new Map<
       return r;
     });
     const limitMs = subAgentSyncSeconds() * 1000;
-    const settled = await Promise.race([all.then(() => null), delay(limitMs).then(() => 'timeout' as const)]);
-    if (settled === 'timeout') {
+    // A steering message ends the wait exactly as the sync budget does: the resumed
+    // sub-agent keeps running and its outcome arrives as the async notice.
+    const steerEscape = steerEscapeSignal(signal);
+    const settled = await Promise.race([
+      all.then(() => null),
+      delay(limitMs).then(() => 'timeout' as const),
+      steerEscape.promise,
+    ]);
+    steerEscape.dispose();
+    if (settled === 'timeout' || settled === 'steer') {
       void all.then((r) => this.deliverResumeAsync(node, r), () => {});
       return JSON.stringify({
         resumed: true,
         async: true,
         escaped: true,
-        waitedMs: limitMs,
+        ...(settled === 'steer' ? { steered: true } : { waitedMs: limitMs }),
         id: node.id,
         done: finished ? [node.id] : [],
         running: finished ? [] : [node.id],
-        note: batchEscapeNote(limitMs),
+        note: settled === 'steer' ? batchSteerNote() : batchEscapeNote(limitMs),
         transcriptDir: this.host.transcriptDir(session.id),
       });
     }
@@ -6141,19 +6539,28 @@ private readonly subStreams = new Map<
     // already-delivered batch and the summaries would never reach the model.
     const limitMs = subAgentSyncSeconds() * 1000;
     const all = Promise.allSettled(tasks);
-    const settled = await Promise.race([all.then(() => null), delay(limitMs).then(() => 'timeout' as const)]);
-    if (settled === 'timeout') {
+    // A steering message ends the wait too — the batch escapes to the background
+    // delivery exactly as a timed-out one does, and the sub-agents are NOT killed
+    // (`runSubAgent` ignores a steer abort). The batch notice delivers the summaries.
+    const steerEscape = steerEscapeSignal(signal);
+    const settled = await Promise.race([
+      all.then(() => null),
+      delay(limitMs).then(() => 'timeout' as const),
+      steerEscape.promise,
+    ]);
+    steerEscape.dispose();
+    if (settled === 'timeout' || settled === 'steer') {
       this.deliverBatchWhenSettled(parent, jobs, tasks, batchStartedAt);
       return JSON.stringify({
         spawned: jobs.length,
         async: true,
         escaped: true,
-        waitedMs: limitMs,
+        ...(settled === 'steer' ? { steered: true } : { waitedMs: limitMs }),
         ids: jobs.map((j) => j.node.id),
         // Which jobs the budget actually caught (see `doneFlags`).
         done: jobs.filter((_, i) => doneFlags[i]).map((j) => j.node.id),
         running: jobs.filter((_, i) => !doneFlags[i]).map((j) => j.node.id),
-        note: batchEscapeNote(limitMs),
+        note: settled === 'steer' ? batchSteerNote() : batchEscapeNote(limitMs),
         transcriptDir: this.host.transcriptDir(session.id),
       });
     }
@@ -6216,7 +6623,13 @@ private readonly subStreams = new Map<
   ): Promise<SubAgentRunResult> {
     return new Promise((resolve) => {
       const abort = new AbortController();
-      const onAbort = () => abort.abort();
+      // A steering message never kills a sub-agent: it ends the *wait* for this batch
+      // (the sync call escapes to the background delivery), and the run keeps going.
+      const onAbort = () => {
+        if (!isSteerAbort(signal)) {
+          abort.abort();
+        }
+      };
       signal.addEventListener('abort', onAbort, { once: true });
 
       const startedAt = Date.now();

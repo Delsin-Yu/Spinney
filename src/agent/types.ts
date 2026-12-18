@@ -230,6 +230,14 @@ export type AgentEvent =
       /** Wall-clock duration of the call, in ms. */
       ms: number;
     }
+  /**
+   * A steering message really entered the history: the loop pushed it as a `user`
+   * message at the boundary, and this is the provider's cue to put the bubble in the
+   * card. `id` is the identity the provider gave the steer when it queued it. A steer
+   * the turn ended before delivering emits nothing — the provider gets it back from
+   * `Agent.takePendingSteers()` and returns it to the composer.
+   */
+  | { type: 'steerDelivered'; id: number }
   | { type: 'done' }
   | { type: 'interrupted' }
   | {
