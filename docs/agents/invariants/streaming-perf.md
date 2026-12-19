@@ -675,20 +675,30 @@ accumulated in `winBlurMs`), and coming back is the moment the diagnostic exists
     the return paths restore the caret when it comes back;
   - `platform` is a `focusout` with `hasFocus=true`, **no gesture** (no press or key in the
     last 600 ms) and no `relatedTarget`: the platform re-taking the focus for the frame.
-    The intent survives and a ladder is armed. Reading this as a click was the Alt+Tab bug:
-    the blur cleared `composerHadFocus` and the window return that followed refused in
-    silence. A `focusout` that follows a gesture or names a `relatedTarget` is the user
-    moving the caret — the intent is over, no line is written (a dock a user clicks in and
-    out of all day would be the noisiest thing in the log);
-  - `restore` is a sequence starting (`reason=window|blur|frame|visible|mount|show`), and its
-    **first attempt calls `focus()` even when `activeElement` is still `#input`**
-    (`retries=0` next to a successful-looking sequence used to mean no focus call happened
-    at all); the `window` return (`viewState`), the inner window's own `focus`
-    (`reason=frame`) and a `visibilitychange` to `visible` are the three return signals;
+    The intent survives and **nothing is armed**. Reading this as a click was the Alt+Tab
+    bug (the blur cleared `composerHadFocus` and the window return that followed refused in
+    silence); arming a restore here was the *next* bug, a loop — focusing the input made
+    the platform take the frame focus again and blur the input, ~60 ms apart, each turn
+    stealing the click or the right-click that caused the blur (measured: 40 such pairs in
+    one session). A `focusout` that follows a gesture or names a `relatedTarget` is the
+    user moving the caret — the intent is over, no line is written (a dock a user clicks in
+    and out of all day would be the noisiest thing in the log);
+  - `restore` is a sequence starting, and there are **three** callers and no more: the
+    host's window return (`reason=window`, `viewState.focused` false → true), a dock mount
+    that moved the composer into another card (`reason=mount`) and the dock reappearing
+    after being hidden (`reason=show`). A ladder calls `focus()` only while the input does
+    not have the focus (never on an already-focused box: `focus()` there is a no-op and the
+    replayed `composerSel` would move the user's caret), and it **ends after six attempts
+    or one second**, whichever comes first (`COMPOSER_FOCUS_ATTEMPTS`): a platform that
+    keeps taking the focus back for the frame must end as a handful of tries, never as a
+    loop. The inner window's own `focus` and `visibilitychange` are deliberately **not**
+    recovery signals;
   - `restored` / `lost` is how it ended after `retries` re-asserts, and `skip` is the policy
-    refusing — the dock hidden or read-only, or a `focusout` that says the user moved the
-    caret elsewhere in this document (`reason=window/hidden`, `…/readonly`,
-    `focus-elsewhere`, `pointer-elsewhere`).
+    refusing — the dock hidden or read-only, a focus moved elsewhere in this document
+    (`focus-elsewhere`), or a press/key/context menu **outside the input** (the intent is
+    cleared at the gesture itself, and a ladder in flight ends there: `gesture-elsewhere` /
+    `pointer-elsewhere`). A gesture in the input — typing, a right-click on the text —
+    keeps the intent, so the menu that closes afterwards does not cost the caret.
   `active=` is the element the document's focus was on (an id, or a tag plus two classes —
   never its text), `msSinceBlur` is `-1` when the caret was never lost in this document. It
   is written per **sequence**, not per tick: a healthy return with the caret in the dock

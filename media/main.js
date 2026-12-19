@@ -14153,6 +14153,14 @@ function relayout() {
    * the margin for a window that came back while the renderer was still catching up.
    */
   const COMPOSER_FOCUS_DEADLINE_MS = 1000;
+  /**
+   * How many `focus()` attempts one sequence may make. A hard cap on top of the deadline
+   * is what makes a platform that keeps taking the focus back for the frame (each attempt
+   * causes one more `focusout`) end as a **bounded** series of tries instead of a loop: a
+   * `focusout` never starts a sequence of its own (only the host's window return, a dock
+   * move and a hidden → visible dock do), and this caps the one sequence that does run.
+   */
+  const COMPOSER_FOCUS_ATTEMPTS = 6;
   let composerHadFocus = false;         // the user's caret was in `#input`
   let composerSel = null;               // the last caret, `{ start, end }`, for a restore
   let composerBlurAt = 0;               // `perfNow()` of the last `focusout` (0 = never)
@@ -14252,18 +14260,25 @@ function relayout() {
 
   /** Put the caret — and the selection it had — back; `true` when the input has the focus. */
   function focusComposerInput(sel) {
-    try {
-      inputEl.focus({ preventScroll: true });
-    } catch (err) {
+    // The caret is replayed **only** when this call is what gave the input the focus. An
+    // input that never lost it keeps the user's caret: applying the saved selection to a
+    // focused box moved it under the typist (a restore sequence re-ran on a repaint and
+    // the cursor jumped back to where the last blur had left it).
+    const hadFocus = document.activeElement === inputEl;
+    if (!hadFocus) {
       try {
-        inputEl.focus();
-      } catch (err2) {
-        /* a detached or disabled input cannot take the focus, and this must not throw */
+        inputEl.focus({ preventScroll: true });
+      } catch (err) {
+        try {
+          inputEl.focus();
+        } catch (err2) {
+          /* a detached or disabled input cannot take the focus, and this must not throw */
+        }
       }
     }
     if (document.activeElement !== inputEl) return false;
     const range = sel || composerSel;
-    if (range && typeof inputEl.setSelectionRange === 'function') {
+    if (!hadFocus && range && typeof inputEl.setSelectionRange === 'function') {
       try {
         const length = typeof inputEl.value === 'string' ? inputEl.value.length : range.end;
         const start = Math.max(0, Math.min(range.start, length));
@@ -14292,10 +14307,16 @@ function relayout() {
   }
 
   /**
-   * Re-assert the caret inside the document the platform just focused. Called from the
-   * window return, from a window-level `focusout`, from a dock mount and from a re-show.
+   * Re-assert the caret inside the document the platform just focused. Called from **three**
+   * places and no more: the host's window return (`viewState.focused` false → true), a dock
+   * mount that moved the composer into another card, and the dock reappearing. A `focusout`
+   * never starts one — see `onComposerFocusOut`.
    *
-   * `reason` only names the sequence in the trace (`window`, `blur`, `mount`, `show`).
+   * `reason` only names the sequence in the trace (`window`, `mount`, `show`). The sequence
+   * is bounded: it calls `focus()` only while the input does not have the focus, and it
+   * ends after {@link COMPOSER_FOCUS_ATTEMPTS} attempts or `COMPOSER_FOCUS_DEADLINE_MS`,
+   * whichever comes first, because a platform that keeps taking the focus back for the
+   * frame must end as a handful of tries and never as a loop.
    * Returns whether a sequence was started — a refusal is the policy working, not a bug.
    */
   function restoreComposerFocus(reason) {
@@ -14310,11 +14331,6 @@ function relayout() {
     const ladder = {
       reason: reason || 'n/a',
       retries: 0,
-      // The first attempt of every sequence calls `focus()` even when the DOM still names
-      // `#input`: `activeElement === inputEl` does not prove the webview **frame** has the
-      // focus the platform handed back (`retries=0` in the log used to be a sequence that
-      // did nothing at all).
-      forced: false,
       deadline: perfNow() + COMPOSER_FOCUS_DEADLINE_MS,
       timer: null,
     };
@@ -14341,12 +14357,15 @@ function relayout() {
         });
         return;
       }
-      if (!composerHasFocus() || !ladder.forced) {
-        ladder.forced = true;
+      // Only a focus the input does not already have: `focus()` on a focused input is a
+      // no-op, and a sequence that keeps calling it when the platform keeps taking the
+      // focus for the frame is a loop, not a recovery (measured: 40 blur/restore pairs
+      // ~60 ms apart in one session, every one of them stealing the click that caused it).
+      if (!composerHasFocus()) {
         ladder.retries++;
         focusComposerInput();
       }
-      if (perfNow() >= ladder.deadline) {
+      if (perfNow() >= ladder.deadline || ladder.retries >= COMPOSER_FOCUS_ATTEMPTS) {
         composerLadder = null;
         postComposerFocusDiag(composerHasFocus() ? 'restored' : 'lost', {
           reason: ladder.reason,
@@ -14394,8 +14413,7 @@ function relayout() {
    * The caret left `#input`. Three different events wear the same name:
    *
    *   * `document.hasFocus()` is false — the **window** went away. The user did nothing,
-   *     so the intent stands; the return paths (`viewState.focused`, the inner window's
-   *     own `focus`, a visibility change) restore the caret when it comes back. A ladder
+   *     so the intent stands; the host's `viewState` return is the one recovery. A ladder
    *     armed here could only tick at nothing, and `focus()` does nothing while the
    *     document has no focus;
    *   * it is true and the move has a **cause in this document** — a press or a key just
@@ -14404,10 +14422,11 @@ function relayout() {
    *     line: a dock a user clicks in and out of all day would be the noisiest thing in
    *     the log;
    *   * it is true and there is **no cause** — the platform re-took the focus for the
-   *     webview frame (`WebviewEditor.focus()` on a window return fires exactly this
-   *     `focusout`). The user left nothing on purpose, so the intent stands and the
-   *     restore is armed. Reading this one as a click was the bug that lost the caret
-   *     for good: the window return then found its own intent gone and silently refused.
+   *     webview frame. The user left nothing on purpose, so the intent stands; **nothing
+   *     is armed**. Arming a restore here is what stole clicks and right-clicks: focusing
+   *     the input made the platform take the frame focus again and blur the input, and the
+   *     two fed each other in a ~60 ms loop (40 pairs in one session). A platform blur is
+   *     logged as `platform` and waits for the window-return ladder.
    */
   function onComposerFocusOut(event) {
     const target = event ? event.target : null;
@@ -14429,8 +14448,11 @@ function relayout() {
       composerHadFocus = false;
       return;
     }
+    // The platform took the focus for the frame: keep the intent (the window-return
+    // ladder is the one recovery) and **start nothing**. A ladder here is what stole
+    // clicks and right-clicks: focusing the input made the platform re-take the frame
+    // focus and blur the input again, and the two fed each other in a ~60 ms loop.
     postComposerFocusDiag('platform', { relatedTarget: 'none' });
-    restoreComposerFocus('blur');
   }
 
   /**
@@ -14442,11 +14464,8 @@ function relayout() {
    */
   function keepComposerCaret() {
     composerHadFocus = true;
-    if (document.activeElement !== inputEl) {
-      focusComposerInput();
-      return;
-    }
-    composerSel = composerSelection();
+    if (document.activeElement === inputEl) return;
+    focusComposerInput();
   }
 
   /**
@@ -14498,8 +14517,12 @@ function relayout() {
    * when the flag says the user was in it.
    */
   function setComposerVisible(visible) {
+    const wasHidden = composerEl.classList.contains('hidden');
     composerEl.classList.toggle('hidden', !visible);
-    if (visible && composerHadFocus) restoreComposerFocus('show');
+    // Only the dock **reappearing** is news: `setActiveLeaf` calls this on every tree and
+    // path repaint, and restoring on each of those re-focused the input (and replayed the
+    // caret) on every repaint while the intent was still set.
+    if (visible && wasHidden && composerHadFocus) restoreComposerFocus('show');
   }
 
   // ---- Input handlers ----
@@ -14642,27 +14665,28 @@ function relayout() {
   inputEl.addEventListener('focusout', onComposerFocusOut);
   composerEl.addEventListener('focusin', onComposerFocusIn);
   composerEl.addEventListener('focusout', onComposerFocusOut);
-  // A press or a key inside the document is the user acting here: a `focusout` that
-  // follows one may clear the intent, a bare one may not (`onComposerFocusOut`).
-  for (const gestureType of ['pointerdown', 'mousedown', 'keydown']) {
+  // A press, key or context menu in the document is the user acting here. In the **input**
+  // it is the user staying in the composer (typing, a right-click on the text); anywhere
+  // else it is the user leaving: the intent is over at once and any restore in flight ends
+  // at that press. Doing it on the gesture itself — not on a `focusout` it may never
+  // produce (a right-click on a card head that is not focusable leaves the input focused)
+  // is what keeps a restore from taking the click or the menu away.
+  for (const gestureType of ['pointerdown', 'mousedown', 'keydown', 'contextmenu']) {
     document.addEventListener(
       gestureType,
-      () => {
+      (event) => {
         composerGestureAt = perfNow();
+        const target = event ? event.target : null;
+        if (target === inputEl) return;
+        if (composerLadder) {
+          stopComposerFocusRestore();
+          postComposerFocusDiag('skip', { reason: 'gesture-elsewhere' });
+        }
+        composerHadFocus = false;
       },
       true,
     );
   }
-  // Two more signals that the focus is back, independent of the host's `viewState`: the
-  // inner window's own `focus` (the platform focusing the webview frame on a window
-  // return, ~50 ms later — and the event the host message can lag behind or miss) and the
-  // page becoming visible again. Each restores only the intent that was kept.
-  window.addEventListener('focus', () => {
-    if (composerHadFocus) restoreComposerFocus('frame');
-  });
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && composerHadFocus) restoreComposerFocus('visible');
-  });
 
   // A press anywhere outside the dock while a restore is in flight is the user choosing a
   // new caret: the sequence ends at the press, not at a `focusin` a card head (which is not

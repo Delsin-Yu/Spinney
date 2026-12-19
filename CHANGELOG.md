@@ -58,18 +58,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **The composer keeps its caret across an Alt+Tab.** Two defects: on the way back the
-  platform re-takes the focus for the webview frame and the input's `focusout` arrives with
-  `document.hasFocus() === true` and no `relatedTarget`, which the webview read as "the user
-  clicked elsewhere in this document" and cleared the composer intent — the window-return
-  restore then refused in silence; and the restore ladder only called `focus()` when the DOM
-  no longer named `#input`, so a sequence that looked successful (`retries=0`) never
-  re-asserted anything. A `focusout` now clears the intent only when a press or key inside
-  the document caused it, or when it names a `relatedTarget`; a bare one is logged as
-  `platform` and keeps the intent. The first attempt of every restore calls `focus()` even
-  when `activeElement` is still `#input`, the inner window's own `focus` event and a
-  `visibilitychange` to visible are two more return signals beside the host's `viewState`,
-  and a window that goes away no longer arms a ladder that can only tick at nothing.
+- **The composer keeps its caret across an Alt+Tab, and the recovery no longer steals
+  clicks.** Three things were wrong. The platform re-takes the focus for the webview frame
+  on a return and the input's `focusout` arrives with `document.hasFocus() === true` and no
+  `relatedTarget`; the webview read that as "the user clicked elsewhere in this document"
+  and cleared the composer intent, so the window-return restore refused in silence. The
+  restore ladder only called `focus()` when the DOM no longer named `#input`, so a sequence
+  that looked healthy (`retries=0`) had re-asserted nothing. And the first fix for those two
+  armed a ladder from any platform `focusout`, from the inner window's own `focus` and from
+  a `visibilitychange` — focus the input, the platform takes the frame focus again and
+  blurs it, arm again: a ~60 ms loop (40 pairs in one session) that stole the click or the
+  right-click that caused the blur, and replayed a stale saved selection over the user's
+  caret whenever a step finished. Now: a bare `focusout` is logged as `platform` and arms
+  nothing; a press, key or context menu **outside the input** clears the intent at the
+  gesture itself and stops any ladder in flight, while one inside the input keeps it; the
+  restore runs only on the host's window return, a dock mount and a dock reappearing, calls
+  `focus()` only while the input does not have the focus, replays the caret only when the
+  call is what gave the focus (a focused input keeps the user's cursor), and is capped at
+  six attempts. The inner-window `focus` and `visibilitychange` signals are gone.
 - **A parallel sub-agent spawn no longer freezes the window.** The sub-agent event path was
   the one streaming path that posted a message per provider delta; a main turn's stream has
   always been coalesced into one message per 50 ms (`flushStreamDeltas`). Three parallel

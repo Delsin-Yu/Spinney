@@ -10646,11 +10646,13 @@ setTimeout(async () => {
         );
       }
 
-      // The platform re-taking the focus on a window return: a `focusout` with
-      // `document.hasFocus()` TRUE, no `relatedTarget` and no press or key behind it. That
-      // is not the user moving the caret — reading it as one cleared the intent, and the
-      // window return that followed refused in silence (the caret lost for good). The
-      // intent must survive it, and the trace must name it `platform`.
+      // The platform re-taking the focus for the webview frame: a `focusout` with
+      // `document.hasFocus()` TRUE, no `relatedTarget` and no press or key behind it (a
+      // right-click on a card head, a click menu, a window return). That is not the user
+      // moving the caret, so the intent survives it — but it must arm **nothing**: arming
+      // a restore here is the loop that stole clicks and right-clicks (focus the input →
+      // the platform takes the frame focus again → the input blurs → arm again …). The
+      // trace must name it `platform`.
       // Wait out the gesture window first: an earlier press in this replay must not make
       // this `focusout` look like a user action.
       await sleep(650);
@@ -10671,29 +10673,39 @@ setTimeout(async () => {
             'be tellable from one that is in the log',
         );
       }
-
-      // The inner window's own `focus` (the platform focusing the webview frame) restores
-      // the caret too: the host's `viewState` may lag behind it or be missed.
-      input.focus();
-      documentFocused = true;
-      document.activeElement = null;   // the platform stomped the inner focus
-      const frameMark = diagnostics.length;
-      for (const handler of listeners.focus || []) {
-        handler({});
-      }
-      await sleep(150);
-      if (document.activeElement !== input) {
+      if (focusReport('restore', 'blur', platformMark)) {
         problems.push(
-          "the inner window's `focus` event did not restore the composer caret (reason `frame`) — the platform's " +
-            'frame focus is the moment the caret is actually lost, and the host message is not the only signal',
+          'the platform focusout armed a restore sequence of its own — a ladder started from a `focusout` is the loop ' +
+            'that stole the click or the right-click that caused the blur',
         );
       }
-      if (!focusReport('restore', 'frame', frameMark)) {
-        problems.push('the inner window `focus` restored nothing and left no `reason: "frame"` composer-focus trace');
+      if (focusReport('restore', 'frame', platformMark) || focusReport('restore', 'visible', platformMark)) {
+        problems.push(
+          'a frame-focus or visibility signal armed a restore sequence — the host `viewState` return is the one ' +
+            'recovery, and a second signal beside it is a second loop',
+        );
       }
 
-      // A press outside the composer is the user leaving: the `focusout` that follows it
-      // clears the intent, and a window return after it must not drag the caret back.
+      // A right-click inside the composer is the user staying in it: the menu belongs to
+      // the text, the intent is kept, and the window return after it still restores.
+      input.focus();
+      documentFocused = true;
+      for (const handler of listeners.contextmenu || []) {
+        handler({ target: input, preventDefault() {}, stopPropagation() {} });
+      }
+      const menuMark = diagnostics.length;
+      windowAwayAndBack();
+      await sleep(150);
+      if (!focusReport('restore', 'window', menuMark)) {
+        problems.push(
+          'a right-click inside the composer cleared the intent — a context menu on the text is not the user ' +
+            'leaving the box, and the window return after it must still restore the caret',
+        );
+      }
+
+      // A press outside the composer is the user leaving: the intent is over at the
+      // gesture itself (no `focusout` needed — a card head is not focusable), and a
+      // window return after it must not drag the caret back.
       input.focus();
       for (const handler of listeners.mousedown || []) {
         handler({ target: document.getElementById('tree-canvas'), preventDefault() {}, stopPropagation() {} });
@@ -10704,8 +10716,8 @@ setTimeout(async () => {
       await sleep(150);
       if (document.activeElement === input) {
         problems.push(
-          'a window return after a press outside the composer focused `#input` — a focusout that follows a press ' +
-            'is the user leaving, and the restore must never steal the caret back',
+          'a window return after a press outside the composer focused `#input` — a press outside the composer is ' +
+            'the user leaving, and the restore must never steal the caret back',
         );
       }
 
