@@ -5,6 +5,25 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2026-12-19
+
+### Fixed
+
+- **The composer's focus recovery no longer loops in a real window.** The Alt+Tab fix that
+  shipped in 0.8.0 armed a restore ladder from any bare `focusout`, and focusing the input
+  made the platform take the frame focus again and blur it, ~60 ms apart (measured: 40
+  blur/restore pairs in one session). Every turn of that loop took back the click or
+  right-click that had caused the blur, and the ladder replayed the saved selection over
+  the user's caret whenever a step finished. A bare `focusout` now arms nothing: the
+  restore has three callers and no more (the host's `viewState` window return, a dock
+  mount, and a dock reappearing), it calls `focus()` only while the input does not have
+  the focus, replays the caret only when the call is what gave the focus, and is capped at
+  six attempts; the inner window's own `focus` and `visibilitychange` signals are gone. A
+  press, key or context menu outside the input clears the intent at the gesture itself and
+  stops any ladder in flight, while a gesture inside the input keeps it. `npm run
+  check:webview` pins it, and the 0.8.0 entry above was amended at the same commit to
+  describe the corrected behaviour.
+
 ## [0.8.0] - 2026-12-19
 
 ### Added
@@ -1835,6 +1854,7 @@ everything the extension contains — the baseline the project had reached at th
   `request-timeout` and `request-stall` lines, so a request that has not produced
   its first byte is now visible *while* it waits.
 
+[0.8.1]: https://github.com/Delsin-Yu/Spinney/releases/tag/v0.8.1
 [0.8.0]: https://github.com/Delsin-Yu/Spinney/releases/tag/v0.8.0
 [0.7.3]: https://github.com/Delsin-Yu/Spinney/releases/tag/v0.7.3
 [0.7.2]: https://github.com/Delsin-Yu/Spinney/releases/tag/v0.7.2
