@@ -19,6 +19,7 @@ import {
   IMAGE_BUDGET_RATIO,
   INLINE_REQUEST_BODY_BYTES,
   MAX_IMAGE_BYTES,
+  MAX_IMAGE_SIDE,
   MAX_REQUEST_IMAGE_BYTES,
   ModelCard,
   cardDisplayName,
@@ -45,6 +46,13 @@ const IMAGE_NEEDS_VISION =
   '[image hidden: the current model does not support images]';
 const IMAGE_FOREIGN_UPLOAD =
   '[image hidden: it was uploaded to a provider that this model cannot read from]';
+/**
+ * The replacement for an image the provider refused as too large (a side over
+ * `MAX_IMAGE_SIDE`). A separate sentence from {@link IMAGE_NEEDS_VISION} on purpose: that one
+ * tells the model the current model cannot see images, which is not what happened and would
+ * send it looking for a card to switch to.
+ */
+const IMAGE_TOO_LARGE = '[image hidden: the provider refused it as too large to process]';
 import * as prompt from './prompt';
 import {
   STEER_ABORT,
@@ -1885,6 +1893,24 @@ export class Agent {
             height: outcome.height,
           }
         : undefined;
+    // The provider's per-side ceiling (`MAX_IMAGE_SIDE`), checked on the bytes that are
+    // actually about to leave: `outcome.width/height` describe them whether the transform
+    // rewrote the pixels or not, so a file this build could not decode — the case that has
+    // no downscale to hide behind — is caught right here instead of 400ing the whole request
+    // later, naming no remedy. A file whose pixel size nothing could read keeps the byte
+    // brake as its backstop, exactly as before.
+    const sentWidth = outcome ? outcome.width : source?.width ?? 0;
+    const sentHeight = outcome ? outcome.height : source?.height ?? 0;
+    const longestSide = Math.max(sentWidth, sentHeight);
+    if (longestSide > MAX_IMAGE_SIDE) {
+      return (
+        `Error: ${resolved} is ${sentWidth}x${sentHeight} px; the provider accepts at most ` +
+        `${MAX_IMAGE_SIDE} px per side, and this build could not make it smaller` +
+        `${outcome && outcome.reason ? ` (${outcome.reason})` : ''}. ` +
+        `The image was not uploaded. Resize it to ${MAX_IMAGE_SIDE} px or less on each side ` +
+        'and read it again, or use the rect argument to keep a region that fits.'
+      );
+    }
     // What those bytes cost the request: a referenced `file_id` costs the file, while the
     // inline transport base64s the image into the body — four characters per three bytes.
     const inline = card?.vision.transport === 'openai';
@@ -2206,9 +2232,9 @@ export class Agent {
   }
 
   /**
-   * Detect a provider "unsupported image" 400 and **repair the history itself**: the
-   * offending image block becomes its placeholder text part, in the message the turn will
-   * store, and the request is retried.
+   * Detect a provider image-rejection 400 and **repair the history itself**: the offending
+   * image block becomes its placeholder text part, in the message the turn will store, and
+   * the request is retried.
    *
    * This is the one mutation of an already-built history this harness performs, and it is
    * deliberate: the request that carried the image was refused, so nothing past that point
@@ -2216,6 +2242,16 @@ export class Agent {
    * both rewrite the prefix invisibly and leave the store disagreeing with the wire
    * (`docs/agents/plans/session-epoch.md` §4.5). The repaired text says exactly what the
    * model would otherwise be told, so a reader of the transcript sees the same thing.
+   *
+   * Two refusals are recognised, and each has its own placeholder because they mean
+   * different things to the model:
+   *
+   *  - `/unsupported image/i` — the provider will not take the image at all.
+   *  - `/image is too large/i` — the measured `The image is too large to process: its width
+   *    and height must each be at most 8192 pixels.` A picture that passed the local side
+   *    check can still land here (an attachment stored before that check existed, a chain
+   *    rebuilt on a card with another endpoint), and without this branch one such block
+   *    keeps every later send of the chain at 400 with no way out short of a new window.
    *
    * DeepSeek names the offending message (`.messages[<n>].image[...]`); when it does, only
    * that message's images are replaced, otherwise every image in the history. Returns true
@@ -2225,9 +2261,12 @@ export class Agent {
     if (!(err instanceof ApiError) || err.status !== 400) {
       return false;
     }
-    if (!/unsupported image/i.test(err.message)) {
+    const unsupported = /unsupported image/i.test(err.message);
+    const tooLarge = !unsupported && /image is too large/i.test(err.message);
+    if (!unsupported && !tooLarge) {
       return false;
     }
+    const placeholder = tooLarge ? IMAGE_TOO_LARGE : IMAGE_NEEDS_VISION;
     const match = /messages\[(\d+)\]/.exec(err.message);
     const named = match ? this.messages[Number(match[1])] : undefined;
     const targets: ChatMessage[] = named ? [named] : this.messages;
@@ -2245,7 +2284,7 @@ export class Agent {
           return part;
         }
         changed++;
-        return { type: 'text', text: IMAGE_NEEDS_VISION };
+        return { type: 'text', text: placeholder };
       });
     }
     return changed > 0;

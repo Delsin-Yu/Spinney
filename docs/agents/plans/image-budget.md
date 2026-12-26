@@ -224,6 +224,20 @@ Landed P0–P3. What is worth knowing when reading the diff:
   at 4:4:4) *before* allocating, rather than trusting a header that could ask for gigabytes; such a
   file passes through untransformed. Non-baseline JPEG, 16-bit / interlaced / 1–4-bit PNG, and
   animated GIF/WebP are all pass-through, which the brake then covers.
+- **Landed after the fact — the per-side ceiling (`MAX_IMAGE_SIDE`, 8192 px).** One pass-through
+  bound turned out to be a wall rather than a saving: a 11600×3866 baseline JPEG (3.85 MiB,
+  2 105 400 coefficient blocks against the decoder's 1 048 576-block ceiling) travelled to the API
+  at its original width, which the endpoint refuses with `The image is too large to process: its
+  width and height must each be at most 8192 pixels.` The request is refused, the bytes stay in
+  the history, and the old repair path matched only `/unsupported image/i`, so that chain 400ed
+  on every later send. Three changes: `prepareAttachment` and `tryReadImage` compare the
+  **outcome's** `width`/`height` against `MAX_IMAGE_SIDE` and refuse over-limit images before
+  uploading (a notice per image at the composer, an `Error:` line in the tool);
+  `markRejectedImages` also matches `/image is too large/i` and writes `IMAGE_TOO_LARGE`, so an
+  already-stored oversized block repairs itself on the next send; the docs classify the side
+  ceiling as a third, separate budget. The pass-through contract the check relies on — an
+  unchanged outcome reporting the source's own pixel size — was already pinned by
+  `check:image`'s fixture cases.
 - **Open item — the fork replay (§2.4b).** `materialiseMessages` refuses to re-inline the raw
   source of a transformed upload (it degrades to the existing placeholder), so a copied chain never
   shows a different image than the original saw — but it also does not yet rebuild the *same* view.

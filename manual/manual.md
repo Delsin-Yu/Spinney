@@ -563,8 +563,11 @@ Only a card with `vision.enabled` accepts an image. Spinney ships `deepseek-flas
 | You switch to a card without image support | Spinney hides the images in the history. It keeps the data and restores it when an image-capable card comes back. |
 | The transport is `deepseek` | Spinney uploads the image first. The status line then reads `Uploading images…`. **Stop** aborts that send. |
 | The upload fails | `Could not upload: {0}. Those images were omitted.` |
+| A side of an image is more than 8192 px | Spinney refuses the image: `{0} is {1}x{2} px. The provider accepts images of at most {3} px on each side, and Spinney could not make this one smaller, so it was not attached. Resize the image and attach it again.` |
 
 An image can be up to 64 MiB. The formats are JPEG, PNG, GIF, and WebP. Spinney reads the format from the content, not from the file name.
+
+The provider accepts an image of 8192 px on each side at most. Spinney makes a large image smaller before the upload. If Spinney cannot make the image smaller, Spinney does not attach the image.
 
 An image of 4000 px costs the same as a small one. The agent reads an image with the `read_image` tool. Spinney crops the image and makes it smaller before the upload, so the model sees a longest side of 1024 px. The argument `rect` keeps one region at full detail. If the request already carries too many image bytes, the tool refuses the image. The tool then tells the agent to let a sub-agent look at the image.
 

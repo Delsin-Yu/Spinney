@@ -5,6 +5,25 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **An image that is more than 8192 px on one side is refused at the attach boundary instead of
+  being uploaded, and an image already stored that way repairs itself.** A 11600×3866 baseline
+  JPEG (3.85 MiB, 2 105 400 coefficient blocks against the decoder's 1 048 576-block ceiling)
+  passed through `transformImage` untransformed, reached the API at its original width, and was
+  refused with `The image is too large to process: its width and height must each be at most 8192
+  pixels.` That 400 matches nothing the harness recognised, so it ended the turn without touching
+  the history: every later send of the chain carried the same block and failed the same way, with
+  no way out short of a new window. `MAX_IMAGE_SIDE` is now a named ceiling in `models.ts`;
+  `SessionRuntime.prepareAttachment` and `Agent.tryReadImage` compare the transform outcome's own
+  width and height against it and refuse before uploading, with one localized notice naming the
+  size and the limit at the composer and an `Error:` line naming the size, the reason and the
+  remedy in the tool; `Agent.markRejectedImages` also matches `/image is too large/i` and replaces
+  the block with its own placeholder (`IMAGE_TOO_LARGE`, not the "unsupported image" sentence), so
+  a history that already carries such an image un-sticks on its next send.
+
 ## [0.8.1] - 2026-12-19
 
 ### Fixed

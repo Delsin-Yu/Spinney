@@ -186,6 +186,20 @@ export const NO_EFFORT = 'none';
 export const MAX_IMAGE_BYTES = 64 * 1024 * 1024;
 
 /**
+ * The provider's **per-side** pixel ceiling: an image whose width or height is over 8192 px
+ * is refused with `The image is too large to process: its width and height must each be at
+ * most 8192 pixels.` That refusal names the offending message (`.messages[<n>]`) and nothing
+ * to do about it, and the bytes are never read — so it is a fourth budget, beside the
+ * per-image and per-request byte ceilings above, and it is the only one a picture's *shape*
+ * can spend. `transformImage` puts a picture within it (downscaling to
+ * {@link IMAGE_TARGET_MAX_SIDE}) whenever it can decode the file; a file it cannot decode
+ * passes through at its original size, which is how a 11600 px JPEG once reached the API.
+ * The attach path and `read_image` therefore refuse anything still over this line before it
+ * is uploaded (`invariants/vision-images.md`).
+ */
+export const MAX_IMAGE_SIDE = 8192;
+
+/**
  * The provider's **per-request** image ceiling: the request carries every uploaded file
  * the chain references, and an over-limit request is refused with
  * `Total image size exceeds the limit: max 200 MB per request, got … MB`

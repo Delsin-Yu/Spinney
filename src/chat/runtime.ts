@@ -63,6 +63,7 @@ import {
   defaultCard,
   effortsFor,
   isVisionCard,
+  MAX_IMAGE_SIDE,
   normalizeEffort,
   providerById,
   resolveCard,
@@ -956,6 +957,23 @@ interface PreparedAttachment {
   /** Present only when the pixels were really rewritten. */
   transform?: ImageTransformRecord;
 }
+
+/**
+ * An attachment that is **not sent at all**: it is still over the provider's per-side pixel
+ * ceiling after the transform, so uploading it could only earn a 400 (`MAX_IMAGE_SIDE`).
+ * The two numbers travel with it so the notice can name them without re-reading the image.
+ */
+interface RefusedAttachment {
+  /** The name the composer gave it, or `image` when it has none. */
+  name: string;
+  width: number;
+  height: number;
+}
+
+/** What `prepareAttachment` answers: bytes to send, or a refusal to report. */
+type AttachmentPreparation =
+  | { ok: true; prepared: PreparedAttachment }
+  | { ok: false; refused: RefusedAttachment };
 
 /**
  * What a wallet readout is a readout **of**: the provider's identity, the dialect it
@@ -3684,19 +3702,41 @@ private readonly subStreams = new Map<
    * unsupported variant, an unreadable one — `changed: false`), or one whose format it cannot
    * even name, is sent **verbatim**, exactly as before this work. The per-request brake in
    * `read_image` stays the backstop.
+   *
+   * The one exception is the provider's **per-side pixel ceiling** (`MAX_IMAGE_SIDE`): a file
+   * the transform cannot shrink stays whatever size it came in at (a JPEG past the decoder's
+   * block ceiling, a non-baseline one, a re-encode that lost to the source), and sending it
+   * earns a 400 on every request the chain ever builds — the request that carried it is
+   * refused and the bytes stay in the history. So it is refused **here**, before anything is
+   * uploaded or stored, and the notice names the two numbers rather than leaving a 400 to do
+   * it later.
    */
-  private async prepareAttachment(att: UserAttachment): Promise<PreparedAttachment> {
+  private async prepareAttachment(att: UserAttachment): Promise<AttachmentPreparation> {
     const raw = dataUrlBytes(att.dataUrl);
     const mime = detectImageMime(raw);
     if (!mime) {
       // Not a format we can measure, so not one we may re-encode: pass it through untouched
       // rather than rebuild a `data:` URL from a mime we had to guess.
-      return { bytes: raw, dataUrl: att.dataUrl };
+      return { ok: true, prepared: { bytes: raw, dataUrl: att.dataUrl } };
     }
     try {
       const out = await transformImage({ bytes: raw, mime });
+      // `out.width` / `out.height` describe the bytes that would be uploaded whether or not
+      // the transform rewrote them (the pass-through fills them from the header or the
+      // decode), so this is the one measurement the ceiling can be compared against. A file
+      // whose size nothing could read reports 0 and is left to the per-request brake.
+      if (Math.max(out.width, out.height) > MAX_IMAGE_SIDE) {
+        this.host.output.appendLine(
+          `[image] refused ${att.name || 'attachment'}: ${out.width}x${out.height} px is over the ` +
+            `${MAX_IMAGE_SIDE} px per-side ceiling${out.reason ? ` (${out.reason})` : ''}`,
+        );
+        return {
+          ok: false,
+          refused: { name: att.name || 'image', width: out.width, height: out.height },
+        };
+      }
       if (!out.changed) {
-        return { bytes: raw, dataUrl: att.dataUrl };
+        return { ok: true, prepared: { bytes: raw, dataUrl: att.dataUrl } };
       }
       const bytes = Buffer.from(out.bytes);
       const dataUrl = `data:${out.mime};base64,${bytes.toString('base64')}`;
@@ -3705,15 +3745,18 @@ private readonly subStreams = new Map<
           `${imageBytesText(bytes.length)}, ${out.sourceWidth}x${out.sourceHeight} -> ${out.width}x${out.height}`,
       );
       return {
-        bytes,
-        dataUrl,
-        transform: {
-          rect: out.rect,
-          targetMaxSide: IMAGE_TARGET_MAX_SIDE,
-          sourceWidth: out.sourceWidth,
-          sourceHeight: out.sourceHeight,
-          width: out.width,
-          height: out.height,
+        ok: true,
+        prepared: {
+          bytes,
+          dataUrl,
+          transform: {
+            rect: out.rect,
+            targetMaxSide: IMAGE_TARGET_MAX_SIDE,
+            sourceWidth: out.sourceWidth,
+            sourceHeight: out.sourceHeight,
+            width: out.width,
+            height: out.height,
+          },
         },
       };
     } catch (err) {
@@ -3721,7 +3764,28 @@ private readonly subStreams = new Map<
         `[image] transform failed for ${att.name || 'attachment'}: ` +
           `${err instanceof Error ? err.message : String(err)}`,
       );
-      return { bytes: raw, dataUrl: att.dataUrl };
+      return { ok: true, prepared: { bytes: raw, dataUrl: att.dataUrl } };
+    }
+  }
+
+  /**
+   * Tell the user, once per refused attachment, which image was over the provider's per-side
+   * pixel ceiling and what to do about it. One notice each: a combined line buries which
+   * picture the numbers belong to. Shared by the composer send and the steering message, so
+   * both paths say the same thing about the same refusal.
+   */
+  private noticeRefusedAttachments(refused: RefusedAttachment[]): void {
+    for (const r of refused) {
+      this.postNotice(
+        'warning',
+        vscode.l10n.t(
+          '{0} is {1}x{2} px. The provider accepts images of at most {3} px on each side, and Spinney could not make this one smaller, so it was not attached. Resize the image and attach it again.',
+          r.name,
+          r.width,
+          r.height,
+          MAX_IMAGE_SIDE,
+        ),
+      );
     }
   }
 
@@ -3902,6 +3966,8 @@ private readonly subStreams = new Map<
       const parts: ContentPart[] = [];
       /** What each image part was actually sent as, by part identity (read back below). */
       const sent = new Map<ContentPart, PreparedAttachment>();
+      /** Attachments over the provider's per-side pixel ceiling: reported, never uploaded. */
+      const refused: RefusedAttachment[] = [];
       if (userText) {
         parts.push({ type: 'text', text: promptOrigin + userText });
       }
@@ -3910,7 +3976,12 @@ private readonly subStreams = new Map<
           // The transform runs first here too: an inlined attachment's wire cost is its
           // `data:` URL, so a smaller image is a smaller request body — the 48 MiB inline
           // ceiling is the one this transport has to fit under.
-          const prepared = await this.prepareAttachment(att);
+          const prep = await this.prepareAttachment(att);
+          if (!prep.ok) {
+            refused.push(prep.refused);
+            continue;
+          }
+          const prepared = prep.prepared;
           const part: ContentPart = { type: 'image_url', image_url: { url: prepared.dataUrl } };
           parts.push(part);
           sent.set(part, prepared);
@@ -3931,7 +4002,14 @@ private readonly subStreams = new Map<
             // Transform before the upload, never after: the bytes that ever reach the
             // provider are the small ones (`docs/agents/plans/image-budget.md` §2.1), and the
             // provider's own `Total image size` cap counts exactly these.
-            const prepared = await this.prepareAttachment(att);
+            const prep = await this.prepareAttachment(att);
+            if (!prep.ok) {
+              // Over the per-side pixel ceiling: nothing was uploaded, and the notice below
+              // says so. Counting it with the failed uploads would misname a refusal.
+              refused.push(prep.refused);
+              continue;
+            }
+            const prepared = prep.prepared;
             const uploaded = await this.clients.upload(sendCard, prepared.bytes, att.name || 'image', uploadSignal);
             const part: ContentPart = { type: 'file', file_id: uploaded.id };
             parts.push(part);
@@ -3961,13 +4039,17 @@ private readonly subStreams = new Map<
             vscode.l10n.t('Could not upload: {0}. Those images were omitted.', failed.join(', ')),
           );
         }
-        if (parts.length === 0) {
-          // Nothing to send (no text and every upload failed).
-          this.syncBusy();
-          this.lastStatus = '';
-          this.post({ type: 'status', text: '' });
-          return { ok: false, code: 'empty' };
-        }
+      }
+      // The refusals are reported for both transports and **before** the empty check: a send
+      // that carried nothing but a refused image is the case where the user most needs the
+      // reason, and it must not read as a silent no-op.
+      this.noticeRefusedAttachments(refused);
+      if (parts.length === 0) {
+        // Nothing to send (no text and every attachment was refused or failed to upload).
+        this.syncBusy();
+        this.lastStatus = '';
+        this.post({ type: 'status', text: '' });
+        return { ok: false, code: 'empty' };
       }
       content = parts;
       // A send below a compression card leads with the handoff block, so the user's message —
@@ -4275,9 +4357,16 @@ private readonly subStreams = new Map<
     const sources: ImageSourceEntry[] = [];
     const sentAttachments: UserAttachment[] = [];
     const sent = new Map<ContentPart, { bytes: Buffer; dataUrl: string; transform?: ImageTransformRecord }>();
+    /** Attachments over the provider's per-side pixel ceiling: reported, never sent. */
+    const refused: RefusedAttachment[] = [];
     if (card.vision.transport === 'openai') {
       for (const att of kept) {
-        const prepared = await this.prepareAttachment(att);
+        const prep = await this.prepareAttachment(att);
+        if (!prep.ok) {
+          refused.push(prep.refused);
+          continue;
+        }
+        const prepared = prep.prepared;
         const part: ContentPart = { type: 'image_url', image_url: { url: prepared.dataUrl } };
         parts.push(part);
         sent.set(part, prepared);
@@ -4290,7 +4379,12 @@ private readonly subStreams = new Map<
       const uploadSignal = new AbortController().signal;
       for (const att of kept) {
         try {
-          const prepared = await this.prepareAttachment(att);
+          const prep = await this.prepareAttachment(att);
+          if (!prep.ok) {
+            refused.push(prep.refused);
+            continue;
+          }
+          const prepared = prep.prepared;
           const uploaded = await this.clients.upload(card, prepared.bytes, att.name || 'image', uploadSignal);
           const part: ContentPart = { type: 'file', file_id: uploaded.id };
           parts.push(part);
@@ -4309,6 +4403,12 @@ private readonly subStreams = new Map<
           vscode.l10n.t('Could not upload: {0}. Those images were omitted.', failed.join(', ')),
         );
       }
+    }
+    this.noticeRefusedAttachments(refused);
+    if (!userText && sentAttachments.length === 0) {
+      // Images only, and every one was refused: there is nothing to steer with, the notice
+      // above said why, and the caller leaves the composer alone.
+      return { empty: true };
     }
     parts.forEach((part, partIndex) => {
       if (partIndex === 0) {

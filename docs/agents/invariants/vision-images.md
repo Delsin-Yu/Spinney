@@ -68,7 +68,7 @@
   all. The same sentence names the rollover entry (`Continue with new context`) as the
   other way forward, since a new window starts without the images too
   (`context-rollover.md`).
-- **Four constants, two budgets — do not confuse them.** `MAX_REQUEST_IMAGE_BYTES` is
+- **Five constants, three budgets — do not confuse them.** `MAX_REQUEST_IMAGE_BYTES` is
   the provider's **per-request** ceiling (200 MB, less a safety margin at the use
   site); `INLINE_REQUEST_BODY_BYTES` (48 MiB) is the inline transport's own body cap;
   `IMAGE_BUDGET_RATIO` (0.9) is the fraction of that ceiling at which the brake fires.
@@ -76,6 +76,25 @@
   already there, so a brake that fired exactly at the wall would arrive one image too
   late. `MAX_IMAGE_BYTES` (64 MiB) is a **per-image** ceiling and nothing more — the
   two are different budgets, which is why a per-image cap can never protect this path.
+  `MAX_IMAGE_SIDE` (8192 px) is the **per-side** ceiling and the only one a picture's
+  *shape* can spend: the endpoint answers `The image is too large to process: its width
+  and height must each be at most 8192 pixels.` (`models.ts`). No byte budget sees it,
+  because the file can be a few MiB and still be 11600 px wide.
+- **A pass-through over `MAX_IMAGE_SIDE` is refused before it is uploaded.** The
+  transform only shrinks what it can decode, so a file it passes through (a JPEG past
+  the decoder's block ceiling, a non-baseline one, a re-encode that lost to the source)
+  keeps its original shape — and that shape may be over the provider's per-side limit.
+  `SessionRuntime.prepareAttachment` and `Agent.tryReadImage` therefore compare the
+  **outcome's own** `width`/`height` (the size of the bytes that would be uploaded,
+  pass-through included) against `MAX_IMAGE_SIDE`: the attach path answers with a
+  `RefusedAttachment` and one localized notice per image (`{0} is {1}x{2} px…`), the
+  tool with an ordinary `Error:` line naming the size, the limit, the decoder's reason
+  and what to do instead. Nothing is uploaded and nothing is stored, and a send that
+  carried only refused images ends as a clean `empty`. A file whose pixel size nothing
+  could read reports 0 and is left to the per-request brake. The measured case: a
+  11600×3866 baseline JPEG (3.85 MiB, 2 105 400 coefficient blocks against the
+  decoder's 1 048 576-block ceiling) reached the API as it was and 400ed every send of
+  that chain.
 - `npm run check:image` and `npm run check:jpeg` are the guards over this path — the PNG
   codec, the resampler, the bytes-in/bytes-out transform and the JPEG decoder — with the
   fixtures verified against an independent tool (PIL) rather than against this repository's
@@ -138,13 +157,19 @@
   copies the provenance it did not have to change, so a placeholder in a copy can be
   turned back into an image by the next epoch that can read it.
 - **A provider-rejected image is repaired in the history, once, deliberately.**
-  A 400 matching `/unsupported image/i` that the local integrity check cannot catch
-  is still the Agent's job to detect — `Agent.markRejectedImages` keeps finding *which*
-  images to repair (only the message DeepSeek names in `.messages[<n>]`, otherwise
-  every image in the history) — but its repair is now **persistent**: the offending
-  block is replaced **in the stored message** by the placeholder text
-  (`IMAGE_NEEDS_VISION` in `agent.ts`), so the request that is retried (up to 8 times,
-  with a `status` event) carries the placeholder in the history itself. The
+  A 400 matching `/unsupported image/i` **or** `/image is too large/i` that the local
+  checks cannot catch is still the Agent's job to detect — `Agent.markRejectedImages`
+  keeps finding *which* images to repair (only the message DeepSeek names in
+  `.messages[<n>]`, otherwise every image in the history) — but its repair is now
+  **persistent**: the offending block is replaced **in the stored message** by the
+  placeholder text, so the request that is retried (up to 8 times, with a `status`
+  event) carries the placeholder in the history itself. The two refusals have their own
+  placeholder because they tell the model different things: `IMAGE_NEEDS_VISION` (the
+  model cannot see images) and `IMAGE_TOO_LARGE` (the provider refused this one as too
+  large). Without the second match one oversized block keeps every later send of the
+  chain at 400, with no way out short of a new window: the request carries the stored
+  bytes, and a 400 the harness does not recognise ends the turn and leaves the history
+  as it was. The
   provenance entry is kept, so a later epoch can materialise the image again; the
   retry costs nothing extra, because the refused request cached nothing past that
   block. `Agent.rejectedImageIds` and the old "hide it on every later request" set are

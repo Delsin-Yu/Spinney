@@ -446,6 +446,7 @@
   "{0} cards": "{0} 张卡片",
   "{0} entries": "{0} 个条目",
   "{0} hits": "{0} 处命中",
+  "{0} is {1}x{2} px. The provider accepts images of at most {3} px on each side, and Spinney could not make this one smaller, so it was not attached. Resize the image and attach it again.": "{0} 是 {1}x{2} px。服务商只接受每边不超过 {3} px 的图片，Spinney 无法把这张图片变小，所以没有附加它。请把图片缩小后再附加。",
   "{0} lines": "{0} 行",
   "{0} matches": "{0} 个匹配",
   "{0} needs a base URL.": "{0} 需要基础 URL。",
